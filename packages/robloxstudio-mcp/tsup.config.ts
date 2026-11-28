@@ -17,5 +17,9 @@ export default defineConfig({
     const assetsDir = join('dist', 'assets');
     mkdirSync(assetsDir, { recursive: true });
     copyFileSync(join('..', 'core', 'assets', 'Baseplate.rbxl'), join(assetsDir, 'Baseplate.rbxl'));
+    copyFileSync(
+      join('..', 'core', 'assets', 'studio-credential-lock.exe'),
+      join(assetsDir, 'studio-credential-lock.exe'),
+    );
   },
 });

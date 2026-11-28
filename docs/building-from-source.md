@@ -14,6 +14,24 @@ On WSL the `.rbxmx` is auto-installed into `/mnt/c/Users/<you>/AppData/Local/Rob
 
 Do not leave both `MCPPlugin.rbxmx` and `MCPInspectorPlugin.rbxmx` in the Studio Plugins folder; Studio loads both and they can register duplicate runtime peers.
 
+## Credential lock helper
+
+Studio is stopped only while the server holds Studio's own sign-in locks, so a
+Studio is never killed halfway through refreshing the sign-in that every Studio
+on the host shares (see `packages/core/src/studio-credential-lock.ts`). On
+Windows and WSL PowerShell takes the locks. Under Wine they live in the
+prefix's wineserver, so the server runs
+`packages/core/assets/studio-credential-lock.exe` through the Wine launcher.
+That helper is built from `packages/core/native/studio-credential-lock.c` with
+a pinned, checksum-verified Zig, byte for byte reproducibly, and the server
+refuses to run a helper whose SHA-256 differs from
+`CREDENTIAL_LOCK_HELPER_SHA256`:
+
+```bash
+npm run build:credential-lock   # rebuild after editing the C source, then update the pinned hash
+npm run check:credential-lock   # verify the committed helper rebuilds identically
+```
+
 ## Feature completion gate
 
 A feature is not complete until the short live Studio gate passes:

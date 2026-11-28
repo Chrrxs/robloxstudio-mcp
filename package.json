@@ -17,6 +17,8 @@
     "build:plugin:inspector": "npm run compile:plugin && node scripts/build-plugin.mjs --variant inspector",
     "build:plugins": "npm run compile:plugin && node scripts/build-plugin.mjs --variant inspector && node scripts/build-plugin.mjs",
     "build:all": "npm run build && npm run build:plugins",
+    "build:credential-lock": "node scripts/build-credential-lock.mjs",
+    "check:credential-lock": "node scripts/build-credential-lock.mjs --check",
     "clean": "npm exec --workspaces -- npx rimraf dist",
     "dev": "npm run build -w packages/core && tsx packages/robloxstudio-mcp/src/index.ts",
     "dev:inspector": "npm run build -w packages/core && tsx packages/robloxstudio-mcp-inspector/src/index.ts",
