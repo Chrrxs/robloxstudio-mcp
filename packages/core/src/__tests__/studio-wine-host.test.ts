@@ -46,6 +46,18 @@ function statLine(pid: number, comm: string, state: string, startTicks: number):
   return `${pid} (${comm}) ${state} 1 ${pid} ${pid} 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 ${startTicks} 1000 100\n`;
 }
 
+// Answers the credential lock helper's protocol in place of Wine running it,
+// recording each hold with the prefix it was asked to use.
+function credentialLockEmulation(lockLog: string): string {
+  return [
+    'if [ "${1##*/}" = studio-credential-lock.exe ]; then',
+    `  printf 'held %s\\n' "$WINEPREFIX" >> ${JSON.stringify(lockLog)}`,
+    "  echo held; read -r _",
+    `  echo released >> ${JSON.stringify(lockLog)}; echo released; exit 0`,
+    'fi',
+  ].join('\n');
+}
+
 function hasExited(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -284,6 +296,7 @@ describe('Wine Studio launcher', () => {
     const launcher = path.join(fixture, 'launcher.sh');
     writeFileSync(launcher, [
       '#!/usr/bin/env bash',
+      credentialLockEmulation(path.join(fixture, 'credential-locks')),
       `{ printf '%s\\n' "$@"; printf 'WINEPREFIX=%s\\n' "$WINEPREFIX"; } > ${JSON.stringify(argsFile)}`,
       body,
       '',
@@ -422,6 +435,97 @@ describe('Wine Studio launcher', () => {
   });
 });
 
+describe('Wine Studio stops hold Studio sign-in locks', () => {
+  let fixture: string;
+  let lockLog: string;
+
+  // Emulates the helper and records whether the Studio stand-in was alive when
+  // the locks were taken and when they were released.
+  function lockLauncher(): string {
+    const launcher = path.join(fixture, 'lock-launcher.sh');
+    writeFileSync(launcher, [
+      '#!/usr/bin/env bash',
+      'alive() { if kill -0 "$RSMCP_TEST_STUDIO_PID" 2>/dev/null; then echo alive; else echo gone; fi; }',
+      `echo "held $WINEPREFIX $(alive)" >> ${JSON.stringify(lockLog)}`,
+      'echo held; read -r _',
+      `echo "released $(alive)" >> ${JSON.stringify(lockLog)}`,
+      'echo released',
+      '',
+    ].join('\n'));
+    chmodSync(launcher, 0o755);
+    return launcher;
+  }
+
+  beforeEach(() => {
+    fixture = mkdtempSync(path.join(os.tmpdir(), 'rsmcp-wine-locks-'));
+    lockLog = path.join(fixture, 'locks');
+  });
+
+  afterEach(() => {
+    delete process.env.RSMCP_TEST_STUDIO_PID;
+    rmSync(fixture, { recursive: true, force: true });
+  });
+
+  linuxTest('takes the locks in the Studio prefix before stopping and releases them after it exited', async () => {
+    const prefix = path.join(fixture, 'prefix');
+    const child = spawn('sleep', ['30'], { stdio: 'ignore', env: { ...process.env, WINEPREFIX: prefix } });
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    try {
+      const pid = child.pid!;
+      process.env.RSMCP_TEST_STUDIO_PID = String(pid);
+      await stopWineStudio(pid, readWineProcessStartTime(pid)!, 5000, undefined, { launcher: lockLauncher() });
+      await exited;
+      expect(readFileSync(lockLog, 'utf8')).toBe(`held ${prefix} alive\nreleased gone\n`);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
+
+  linuxTest('a requested stop still stops Studio when the locks cannot be taken', async () => {
+    const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const pid = child.pid!;
+      await stopWineStudio(pid, readWineProcessStartTime(pid)!, 2000, undefined, { launcher: '/bin/false' });
+      await exited;
+      expect(errors).toHaveBeenCalledWith(expect.stringMatching(/Could not take Studio's sign-in locks.*stopping anyway/u));
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+    }
+  });
+
+  linuxTest('aborting a started launch holds the locks; aborting a gated one does not need them', async () => {
+    const exe = path.join(fixture, 'RobloxStudioBeta.exe');
+    writeFileSync(exe, '');
+    const launcher = path.join(fixture, 'launcher.sh');
+    writeFileSync(launcher, [
+      '#!/usr/bin/env bash',
+      credentialLockEmulation(lockLog),
+      `exec -a "$1" ${JSON.stringify(process.execPath)} -e 'setTimeout(() => {}, 60000)'`,
+      '',
+    ].join('\n'));
+    chmodSync(launcher, 0o755);
+    const env = { ...process.env, WINEPREFIX: path.join(fixture, 'prefix') };
+
+    const gated = await spawnWineStudio(launcher, exe, [], { cwd: fixture, env });
+    await gated.abort();
+    expect(hasExited(gated.pid)).toBe(true);
+    expect(existsSync(lockLog)).toBe(false);
+
+    const started = await spawnWineStudio(launcher, exe, [], { cwd: fixture, env });
+    try {
+      await started.authorize();
+      await started.abort();
+      expect(hasExited(started.pid)).toBe(true);
+      expect(readFileSync(lockLog, 'utf8')).toBe(`held ${path.join(fixture, 'prefix')}\nreleased\n`);
+    } finally {
+      if (!hasExited(started.pid)) process.kill(started.pid, 'SIGKILL');
+    }
+  });
+});
+
 describe('Wine host managed Studio lifecycle', () => {
   let fixture: string;
   let launcher: string;
@@ -453,6 +557,7 @@ describe('Wine host managed Studio lifecycle', () => {
     writeFileSync(placeFile, '');
     writeFileSync(launcher, [
       '#!/usr/bin/env bash',
+      credentialLockEmulation(path.join(fixture, 'credential-locks')),
       `{ printf '%s\\n' "$@"; printf 'WINEPREFIX=%s\\n' "$WINEPREFIX"; } > ${JSON.stringify(argsFile)}`,
       `exec -a "$1" ${JSON.stringify(process.execPath)} -e 'setTimeout(() => {}, 60000)'`,
       '',
@@ -531,6 +636,10 @@ describe('Wine host managed Studio lifecycle', () => {
 
     await expect(studio.closeByLaunchId(record.recordId!)).resolves.toMatchObject({ status: 'closed' });
     await waitUntil(() => hasExited(pid));
+    // The close held Studio's sign-in locks in the prefix the running Studio uses.
+    expect(readFileSync(path.join(fixture, 'credential-locks'), 'utf8')).toBe(
+      `held ${path.join(fixture, 'prefix')}\nreleased\n`,
+    );
     await expect(studio.closeByLaunchId(record.recordId!)).resolves.toMatchObject({ status: 'already_closed' });
   });
 

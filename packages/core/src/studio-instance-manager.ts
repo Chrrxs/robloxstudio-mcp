@@ -5,6 +5,12 @@ import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
 import { fileTimeToUnixMs, waitForStudioSignInToSettle } from './studio-sign-in.js';
+import {
+  credentialLockWaitMs,
+  powershellCredentialGuardCall,
+  powershellCredentialGuardFunction,
+  withPowershellCredentialGuard,
+} from './studio-credential-lock.js';
 import { findPlaytestProcesses, playtestProcessRole, type PlaytestProcess, type StudioProcessNode } from './playtest-processes.js';
 import {
   ManagedInstanceRegistry,
@@ -121,6 +127,8 @@ export interface PlaytestProcessCloseResult {
 const BASEPLATE_TEMP_DIR = path.join(os.tmpdir(), 'robloxstudio-mcp-baseplates');
 const BASEPLATE_TEMP_NAME = /^Baseplate-\d+-\d+\.rbxl$/;
 const BASEPLATE_TEMPLATE_NAME = 'Baseplate.rbxl';
+// The broker waits 10 s for an aborted launcher before stopping Studio itself.
+const LAUNCH_ABORT_LOCK_WAIT_MS = 5000;
 
 export interface ConnectedStudioInstance {
   instanceId: string;
@@ -855,30 +863,43 @@ public sealed class McpSuspendedStudio : IDisposable
     }
 }
 '@`,
+    // A resumed Studio may be signing in, so aborting it holds Studio's credential locks.
+    powershellCredentialGuardFunction(),
     `$launch = [McpSuspendedStudio]::Start(${powershellStringLiteral(windowsExe)}, ${powershellStringLiteral(commandLine)}, ${windowsWorkingDirectory === undefined ? '$null' : powershellStringLiteral(windowsWorkingDirectory)}, ${testWorkerJobName === undefined ? '$null' : powershellStringLiteral(testWorkerJobName)})`,
     'try {',
     '[Console]::Out.WriteLine((ConvertTo-Json @{ pid = $launch.ProcessId; started = [string]$launch.StartedAtFileTime } -Compress)); [Console]::Out.Flush()',
     '$accepted = $false',
+    '$resumed = $false',
     '$command = [Console]::In.ReadLine()',
     'if ($command -eq "MCP_STUDIO_LAUNCH_ACCEPT") {',
     '$launch.Resume()',
+    '$resumed = $true',
     '[Console]::Out.WriteLine("MCP_STUDIO_LAUNCH_RESUMED"); [Console]::Out.Flush()',
     '$command = [Console]::In.ReadLine()',
     'if ($command -eq "MCP_STUDIO_LAUNCH_COMPLETE") { $launch.Release(); $accepted = $true }',
-    'elseif ($command -eq "MCP_STUDIO_LAUNCH_ABORT") { $launch.Abort(); $accepted = $true }',
+    `elseif ($command -eq "MCP_STUDIO_LAUNCH_ABORT") { ${powershellCredentialGuardCall('$launch.Abort()', { waitMs: LAUNCH_ABORT_LOCK_WAIT_MS, stopAnyway: true })}; $accepted = $true }`,
     'else { throw "Resumed Studio launch was not completed or aborted." }',
     '} elseif ($command -eq "MCP_STUDIO_LAUNCH_ABORT") { $launch.Abort(); $accepted = $true }',
     'else { throw "Studio launch identity was not accepted." }',
     '} finally {',
-    'try { if (-not $accepted) { $launch.Abort() } } finally { $launch.Dispose() }',
+    `try { if (-not $accepted) { if ($resumed) { ${powershellCredentialGuardCall('$launch.Abort()', { waitMs: LAUNCH_ABORT_LOCK_WAIT_MS, stopAnyway: true })} } else { $launch.Abort() } } } finally { $launch.Dispose() }`,
     '}',
   ].join('\n');
 }
 
-export function buildWindowsStudioStopScript(processId: number, startedAt: string): string {
+/**
+ * Ends one exact Studio process (PID plus creation FILETIME) and waits for it
+ * to exit, holding Studio's credential locks throughout (studio-credential-lock.ts).
+ * The caller asked for this stop, so it proceeds past a Studio stuck holding them.
+ */
+export function buildWindowsStudioStopScript(
+  processId: number,
+  startedAt: string,
+  lockWaitMs = credentialLockWaitMs(15000),
+): string {
   if (!Number.isSafeInteger(processId) || processId <= 0) throw new Error('processId must be a positive integer.');
   if (!/^[1-9]\d*$/u.test(startedAt)) throw new Error('startedAt must be a positive FILETIME string.');
-  return [
+  const stop = [
     `$processId = [int]${processId}`,
     `$expectedStartedAt = [long]${startedAt}`,
     '$studio = $null',
@@ -891,15 +912,28 @@ export function buildWindowsStudioStopScript(processId: number, startedAt: strin
     '$studio.WaitForExit()',
     '}',
     '} finally { if ($null -ne $studio) { $studio.Dispose() } }',
-  ].join('; ');
+  ].join('\n');
+  return withPowershellCredentialGuard(stop, { waitMs: lockWaitMs, stopAnyway: true });
 }
 
-/** Ends each exact process (PID plus creation FILETIME) in one PowerShell call. */
-export function buildWindowsStudioStopManyScript(targets: { pid: number; startedAt: string }[]): string {
+/** Ends each exact process (PID plus creation FILETIME) in one PowerShell call, holding Studio's credential locks. */
+export function buildWindowsStudioStopManyScript(
+  targets: { pid: number; startedAt: string }[],
+  lockWaitMs = credentialLockWaitMs(15000),
+): string {
   for (const { pid, startedAt } of targets) {
     if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('processId must be a positive integer.');
     if (!/^[1-9]\d*$/u.test(startedAt)) throw new Error('startedAt must be a positive FILETIME string.');
   }
+  const stop = [
+    '$stopped = @()',
+    '$failures = @()',
+    // One process that cannot be ended must not keep the others running.
+    ...targets.map(({ pid, startedAt }) =>
+      `try { $stopped += @(Stop-ExactStudio ${pid} ${startedAt}) } catch { $failures += "${pid}: $($_.Exception.Message)" }`),
+    'foreach ($studio in $stopped) { if ($null -ne $studio) { try { $studio.WaitForExit() } finally { $studio.Dispose() } } }',
+    'if ($failures.Count -gt 0) { throw ($failures -join "; ") }',
+  ].join('\n');
   return [
     'function Stop-ExactStudio([int]$processId, [long]$expectedStartedAt) {',
     '$studio = $null',
@@ -910,13 +944,7 @@ export function buildWindowsStudioStopManyScript(targets: { pid: number; started
     'return $studio',
     '} catch { $studio.Dispose(); throw }',
     '}',
-    '$stopped = @()',
-    '$failures = @()',
-    // One process that cannot be ended must not keep the others running.
-    ...targets.map(({ pid, startedAt }) =>
-      `try { $stopped += @(Stop-ExactStudio ${pid} ${startedAt}) } catch { $failures += "${pid}: $($_.Exception.Message)" }`),
-    'foreach ($studio in $stopped) { if ($null -ne $studio) { try { $studio.WaitForExit() } finally { $studio.Dispose() } } }',
-    'if ($failures.Count -gt 0) { throw ($failures -join "; ") }',
+    withPowershellCredentialGuard(stop, { waitMs: lockWaitMs, stopAnyway: true }),
   ].join('\n');
 }
 
@@ -936,7 +964,7 @@ async function settleWindowsStudioSignIn(startedAt: string): Promise<void> {
 }
 
 async function stopWindowsStudio(processId: number, startedAt: string, timeoutMs = 15000): Promise<void> {
-  await powershellAsync(buildWindowsStudioStopScript(processId, startedAt), timeoutMs);
+  await powershellAsync(buildWindowsStudioStopScript(processId, startedAt, credentialLockWaitMs(timeoutMs)), timeoutMs);
 }
 
 async function spawnWindowsStudio(
@@ -2420,7 +2448,8 @@ export class StudioInstanceManager {
       }
     } else if (process.platform === 'win32' || isWsl()) {
       try {
-        await powershellAsync(buildWindowsStudioStopManyScript(processes), Math.max(1, deadline - Date.now()));
+        const remaining = Math.max(1, deadline - Date.now());
+        await powershellAsync(buildWindowsStudioStopManyScript(processes, credentialLockWaitMs(remaining)), remaining);
       } catch (error) {
         stopErrors.push(error instanceof Error ? error.message : String(error));
       }
@@ -2550,7 +2579,9 @@ export class StudioInstanceManager {
         if (startedAt === undefined) {
           throw new Error('Cannot stop a Wine Studio process without its creation-time identity.');
         }
-        await stopWineStudio(processId, startedAt, Math.max(1, deadline - Date.now()));
+        await stopWineStudio(processId, startedAt, Math.max(1, deadline - Date.now()), undefined, {
+          launcher: (this.platformCapabilities ?? getStudioPlatformCapabilities()).wineLauncher,
+        });
       } else {
         try {
           process.kill(processId, 'SIGTERM');

@@ -318,6 +318,12 @@ exe="$1"; shift
 exec wine "$exe" "$@"
 ```
 
+Before it stops a Studio it launched, the server also runs the bundled
+`studio-credential-lock.exe` through the same launcher, with the `WINEPREFIX`
+of the running Studio, to hold Studio's sign-in locks until Studio has exited;
+otherwise a Studio stopped while refreshing its sign-in signs out every Studio
+in the prefix. If the helper cannot run, the stop goes ahead and says so.
+
 Wrappers that start Studio in a new process, such as `proton run`, do not keep
 the PID and are rejected. The same applies to launchers that run Wine inside a
 sandbox with its own PID namespace, such as Flatpak, bubblewrap, or the Steam

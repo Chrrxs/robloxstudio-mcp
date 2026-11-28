@@ -16,6 +16,7 @@ import {
 import * as path from 'path';
 import { defaultManagedInstanceRegistryDir } from './managed-instance-registry.js';
 import type { StudioProcessInfo } from './studio-instance-manager.js';
+import { credentialLockWaitMs, wineEnvironmentOf, withWineCredentialLocks } from './studio-credential-lock.js';
 
 // Native Linux hosts run the Windows Studio build under Wine. The configured
 // launcher (ROBLOX_STUDIO_WINE_LAUNCHER) is invoked as
@@ -62,6 +63,8 @@ export interface WineStudioLaunchOptions {
   studioExecTimeoutMs?: number;
   /** Directory for per-launch launcher output logs; output is discarded when unset. */
   logDir?: string;
+  /** Overrides the bundled credential lock helper taken before aborting a started Studio. */
+  credentialLockHelper?: string;
 }
 
 export interface WineStudioProcess {
@@ -301,24 +304,57 @@ function signalProcess(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
-/** Stops the exact Wine Studio process identified by PID and creation FILETIME. */
+export interface WineStudioStopOptions {
+  /** The Wine launcher, used to take Studio's credential locks in its prefix; defaults to ROBLOX_STUDIO_WINE_LAUNCHER. */
+  launcher?: string;
+  /** Overrides the bundled credential lock helper. */
+  credentialLockHelper?: string;
+}
+
+/**
+ * Stops the exact Wine Studio process identified by PID and creation FILETIME,
+ * holding Studio's credential locks in its prefix until it has exited, so it is
+ * never stopped while refreshing the shared sign-in (studio-credential-lock.ts).
+ */
 export async function stopWineStudio(
   pid: number,
   startedAt: string,
   timeoutMs: number,
   procRoot = DEFAULT_PROC_ROOT,
+  options: WineStudioStopOptions = {},
 ): Promise<void> {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('processId must be a positive integer.');
   if (!/^[1-9]\d*$/u.test(startedAt)) throw new Error('startedAt must be a positive FILETIME string.');
   const isTarget = () => readWineProcessStartTime(pid, procRoot) === startedAt;
   if (!isTarget()) return;
-  signalProcess(pid, 'SIGTERM');
-  const graceDeadline = Date.now() + Math.min(TERMINATE_GRACE_MS, timeoutMs / 2);
-  while (Date.now() < graceDeadline) {
-    await delay(POLL_INTERVAL_MS);
+  const deadline = Date.now() + timeoutMs;
+  const stop = async (): Promise<void> => {
     if (!isTarget()) return;
+    const remaining = Math.max(0, deadline - Date.now());
+    signalProcess(pid, 'SIGTERM');
+    const graceDeadline = Date.now() + Math.min(TERMINATE_GRACE_MS, remaining / 2);
+    while (Date.now() < graceDeadline) {
+      await delay(POLL_INTERVAL_MS);
+      if (!isTarget()) return;
+    }
+    if (isTarget()) signalProcess(pid, 'SIGKILL');
+    // The locks are released only once the process can no longer run.
+    while (isTarget() && Date.now() < deadline) await delay(POLL_INTERVAL_MS);
+  };
+  const launcher = options.launcher ?? (process.env.ROBLOX_STUDIO_WINE_LAUNCHER || undefined);
+  if (launcher === undefined) {
+    console.error('[studio] No Wine launcher is configured to take Studio\'s sign-in locks; stopping anyway.');
+    await stop();
+    return;
   }
-  if (isTarget()) signalProcess(pid, 'SIGKILL');
+  await withWineCredentialLocks({
+    launcher,
+    env: { ...process.env, ...wineEnvironmentOf(pid, procRoot) },
+    // Taking the locks, Wine start-up included, leaves a quarter of the budget for the stop.
+    waitMs: credentialLockWaitMs(timeoutMs),
+    startAllowanceMs: Math.floor(timeoutMs / 4),
+    helperPath: options.credentialLockHelper,
+  }, stop);
 }
 
 /**
@@ -513,19 +549,35 @@ export async function spawnWineStudio(
   };
   const abort = async (): Promise<void> => {
     if (controlState === 'released') return;
+    // Before authorization nothing Windows-side has run; after it, Studio may be signing in.
+    const studioRan = controlState !== 'pending';
     controlState = 'aborted';
     if (exitDetail !== undefined) return;
-    // The child is not yet reaped, so its PID cannot have been reused.
-    child.kill('SIGKILL');
-    const { promise: timedOut, resolve: markTimedOut } = Promise.withResolvers<boolean>();
-    const timer = setTimeout(() => markTimedOut(true), ABORT_TIMEOUT_MS);
-    try {
-      if (await Promise.race([exited.then(() => false), timedOut])) {
-        throw new Error(`Timed out aborting Wine Studio process ${pid}.`);
+    const kill = async (): Promise<void> => {
+      if (exitDetail !== undefined) return;
+      // The child is not yet reaped, so its PID cannot have been reused.
+      child.kill('SIGKILL');
+      const { promise: timedOut, resolve: markTimedOut } = Promise.withResolvers<boolean>();
+      const timer = setTimeout(() => markTimedOut(true), ABORT_TIMEOUT_MS);
+      try {
+        if (await Promise.race([exited.then(() => false), timedOut])) {
+          throw new Error(`Timed out aborting Wine Studio process ${pid}.`);
+        }
+      } finally {
+        clearTimeout(timer);
       }
-    } finally {
-      clearTimeout(timer);
+    };
+    if (!studioRan) {
+      await kill();
+      return;
     }
+    await withWineCredentialLocks({
+      launcher,
+      env: spawnOptions.env ?? process.env,
+      waitMs: credentialLockWaitMs(ABORT_TIMEOUT_MS),
+      startAllowanceMs: ABORT_TIMEOUT_MS,
+      helperPath: options.credentialLockHelper,
+    }, kill);
   };
 
   return {
