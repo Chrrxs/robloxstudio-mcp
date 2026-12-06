@@ -1608,6 +1608,18 @@ export class RobloxStudioTools {
     return this.instanceManager.getLifecycleCapabilities();
   }
 
+  /** Studio launches whose authorize/complete handles only this process holds. */
+  retainedLaunchCount(): number {
+    return this.instanceManager.retainedLaunchCount();
+  }
+
+  /** Tool calls still running, including ones that answered "pending". */
+  runningToolJobCount(): number {
+    let running = 0;
+    for (const job of this.toolJobs.values()) if (job.outcome === undefined) running++;
+    return running;
+  }
+
   async dispose(): Promise<void> {
     this.unsubscribePeerRegistered();
     await this.managedConnectionAssociations;

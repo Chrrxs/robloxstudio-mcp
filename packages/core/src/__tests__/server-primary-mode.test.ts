@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { createServer, type Server } from 'node:net';
+import { createServer, type Server, type Socket } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { RobloxStudioMCPServer } from '../server.js';
 
@@ -16,11 +16,15 @@ describe('primary-only server startup', () => {
   const originalRequirePrimary = process.env.ROBLOX_STUDIO_REQUIRE_PRIMARY;
   const originalNoAuth = process.env.ROBLOX_STUDIO_NO_AUTH;
   let blocker: Server | undefined;
+  const blockerSockets = new Set<Socket>();
 
   afterEach(async () => {
     if (blocker?.listening) {
       const closed = once(blocker, 'close');
       blocker.close();
+      // The server's handover request is left hanging by this foreign listener.
+      for (const socket of blockerSockets) socket.destroy();
+      blockerSockets.clear();
       await closed;
     }
     blocker = undefined;
@@ -37,7 +41,7 @@ describe('primary-only server startup', () => {
   });
 
   test('refuses proxy fallback when an automatically assigned port is stolen', async () => {
-    blocker = createServer();
+    blocker = createServer((socket) => blockerSockets.add(socket));
     const port = await listenOnLoopback(blocker);
     process.env.ROBLOX_STUDIO_PORT = String(port);
     delete process.env.ROBLOX_STUDIO_HOST;
@@ -57,6 +61,7 @@ describe('primary-only server startup', () => {
     const errors = errorSpy.mock.calls.flat().join('\n');
     expect(errors).toContain('refusing proxy mode');
     expect(errors).not.toContain('entering proxy mode');
-    expect(fetchSpy).not.toHaveBeenCalled();
+    // It only asks the port's owner to hand the port over; it never proxies.
+    expect(fetchSpy.mock.calls.map(([url]) => String(url))).toEqual([`http://localhost:${port}/broker/yield`]);
   });
 });
