@@ -1608,6 +1608,13 @@ export class RobloxStudioTools {
     return this.instanceManager.getLifecycleCapabilities();
   }
 
+  /** Tool calls that answered "pending" and are still running. */
+  runningToolJobCount(): number {
+    let running = 0;
+    for (const job of this.toolJobs.values()) if (job.outcome === undefined) running++;
+    return running;
+  }
+
   async dispose(): Promise<void> {
     this.unsubscribePeerRegistered();
     await this.managedConnectionAssociations;

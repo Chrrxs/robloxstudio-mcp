@@ -1,4 +1,4 @@
-import { RobloxStudioMCPServer, getReadOnlyTools } from '@chrrxs/robloxstudio-mcp-core';
+import { RobloxStudioMCPServer, startStdioRelayIfNeeded, getReadOnlyTools } from '@chrrxs/robloxstudio-mcp-core';
 import { createRequire } from 'module';
 import { installBundledPlugin, installPlugin } from './install-plugin.js';
 
@@ -17,6 +17,8 @@ if (installBundledOnly || installWithFallback) {
     console.error(err instanceof Error ? err.message : String(err));
     process.exitCode = 1;
   });
+} else if (startStdioRelayIfNeeded()) {
+  // This process relays stdio to the server it started; see startStdioRelayIfNeeded.
 } else {
   const autoInstallPlugin = process.argv.includes('--auto-install-plugin');
 

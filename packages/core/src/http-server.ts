@@ -15,6 +15,8 @@ import type { ToolInvocationContext } from './mcp-runtime.js';
 import { tokensMatch } from './auth.js';
 import { StudioLaunchPreDispatchError } from './studio-instance-manager.js';
 import { HTTP_BODY_LIMIT_BYTES } from './http-body-limits.js';
+import { BROKER_YIELD_PATH } from './broker-lifetime.js';
+import type { BrokerControl } from './broker-lifetime.js';
 import {
   WebSocketStudioTransport,
   MAX_ACTIVE_STUDIO_SOCKETS,
@@ -393,7 +395,7 @@ function rejectStudioUpgrade(socket: Duplex, status: number, error: string): voi
   );
 }
 
-export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService, allowedTools?: Set<string>, serverConfig?: StreamableHttpConfig, security?: HttpSecurityOptions): RobloxStudioHttpApp {
+export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService, allowedTools?: Set<string>, serverConfig?: StreamableHttpConfig, security?: HttpSecurityOptions, broker?: BrokerControl): RobloxStudioHttpApp {
   // Express cannot know about the lifecycle controls attached below.
   const app = express() as unknown as RobloxStudioHttpApp;
   const allowedProxyEndpoints = allowedTools
@@ -570,7 +572,7 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
     const path = requestPath.toLowerCase().replace(/\/+$/, '');
     return path === '/mcp' || path.startsWith('/mcp/') ||
       path === '/proxy' || path === '/topology' || path === '/request-status' || path === '/unregister-instance-id' ||
-      path === '/create-multiplayer-group' || path === '/remove-multiplayer-group';
+      path === '/create-multiplayer-group' || path === '/remove-multiplayer-group' || path === BROKER_YIELD_PATH;
   };
   app.use((req, res, next) => {
     if (!authToken || !authRequired(req.path)) {
@@ -591,6 +593,18 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
       message: 'Missing or invalid auth token. Send it as "X-MCP-Auth: <token>" or "Authorization: Bearer <token>". ' +
         (security?.authTokenHint ?? 'The token is in ~/.robloxstudio-mcp/auth-token (or ROBLOX_STUDIO_AUTH_TOKEN).'),
     });
+  });
+
+  // -- Broker usage --
+  // Every client request keeps a detached broker alive. Studio plugin
+  // housekeeping does not: connected Studios count through their peers, and a
+  // rejected plugin that keeps retrying /ready must not hold the port forever.
+  const pluginHousekeeping = new Set(['/ready', '/disconnect', '/studio', '/events', '/response', BROKER_YIELD_PATH]);
+  app.use((req, res, next) => {
+    if (broker && !pluginHousekeeping.has(req.path.toLowerCase().replace(/\/+$/, ''))) {
+      res.once('close', broker.beginClientRequest());
+    }
+    next();
   });
 
   app.use(express.json({ limit: HTTP_BODY_LIMIT_BYTES }));
@@ -658,6 +672,7 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
         delete passive.peerId;
         return passive;
       }),
+      broker: broker?.describe(),
     });
   });
 
@@ -1045,6 +1060,12 @@ export function createHttpServer(tools: RobloxStudioTools, bridge: BridgeService
       req.removeListener('aborted', abort);
       res.removeListener('close', abort);
     }
+  });
+
+  // A newer MCP server asks for the port. Only a broker whose stdio MCP client
+  // has gone agrees; one with a client keeps the port, and the asker proxies.
+  app.post(BROKER_YIELD_PATH, (_req, res) => {
+    res.json(broker?.requestYield() ?? { yielding: false, reason: 'mcp_client_attached' });
   });
 
 

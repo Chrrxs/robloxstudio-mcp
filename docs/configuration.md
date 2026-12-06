@@ -143,6 +143,35 @@ every MCP client that runs the older version: the new session then takes the
 port and installs its plugin. `GET http://localhost:58741/health` reports the
 port owner's `serverVersion`.
 
+### When the MCP client goes away
+
+MCP clients stop an idle stdio server by closing its stdin and then killing it
+(omp does this after `mcp.idleStopMinutes`, 5 by default), but Carbon, the
+`studio-mcp` CLI and running playtests reach the port owner over HTTP, which the
+MCP client never sees. On Linux, macOS and WSL the process the client starts is
+therefore a small stdio relay: the server runs in its own session behind it, so
+the client's kill (including omp's process-group kill) ends only the relay.
+
+When the port owner's stdin closes, it stops serving MCP over stdio but keeps
+the Studio port while anything uses it: a connected Studio plugin, an HTTP
+request in flight, a pending Studio request or tool call, or any HTTP client
+request (`/health`, `/mcp/...`, proxied calls) in the last
+`ROBLOX_STUDIO_BROKER_IDLE_EXIT_MS` (10 minutes). Once nothing has used it for
+that long it exits and frees the port; a server nobody used exits with its
+client. `/health` reports `broker.mcpClient: "detached"` meanwhile, and its log
+moves to `robloxstudio-mcp-broker-<port>.log` in the system temp directory.
+
+A server whose MCP client has gone never keeps the port from one that has a
+client. A new session (such as omp restarting the server, which rebuilds the
+dev checkout) asks it for the port; it finishes in-flight requests for up to 10
+seconds, exits, and the new session takes the port and installs its plugin.
+Studio reconnects to the new owner. A port owner whose client is still attached
+never hands the port over, so sessions on the same port do not take it from each
+other. `SIGTERM`, `SIGINT` and `SIGHUP` still shut the server down at once.
+
+Set `ROBLOX_STUDIO_BROKER_IDLE_EXIT_MS=0` to end the server with its MCP client
+as before. On Windows the server always does.
+
 ## Host window capture
 
 `capture_screenshot` first asks Studio for the frame (StudioCaptureService, then
@@ -376,6 +405,7 @@ capture works (see [Host window capture](#host-window-capture)).
 | `ROBLOX_STUDIO_WINE_LAUNCHER` | Unset | Native Linux only: executable that `exec`s Wine on Studio. See [Native Linux with Wine](#native-linux-with-wine). |
 | `ROBLOX_STUDIO_WINE_START_TIMEOUT_MS` | `60000` | Native Linux with Wine only: how long an authorized launch may take to become `RobloxStudioBeta.exe`, from 1 to 150000 ms. |
 | `ROBLOX_STUDIO_MCP_RESPONSE_BUDGET_MS` | `25000` | Longest a playtest lifecycle call or `wait_until` holds its response, from 1000 to 3600000 ms. Work still running then returns `state: "pending"` with a `requestId` for `get_request_status`. It also caps each `get_request_status` `wait_ms`, including bridge operations and `generate_model` jobs; a capped status reports `waitCappedMs`. Raise it if your MCP client allows longer calls. |
+| `ROBLOX_STUDIO_BROKER_IDLE_EXIT_MS` | `600000` | How long the port owner keeps the Studio port unused after its MCP client goes away. `0` ends the server with its MCP client. See [When the MCP client goes away](#when-the-mcp-client-goes-away). |
 
 Creator Store audio preview requires the `legacy-asset:manage` scope (Legacy
 Assets → manage in the API key settings); `asset:read` alone returns 403. See
