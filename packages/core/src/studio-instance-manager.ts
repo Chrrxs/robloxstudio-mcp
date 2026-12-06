@@ -1748,6 +1748,14 @@ export class StudioInstanceManager {
     };
   }
 
+  /**
+   * Launches whose authorize/complete handles live only in this process. Another
+   * broker cannot resume them, and stops them as orphans once this one exits.
+   */
+  retainedLaunchCount(): number {
+    return this.launchControls.size;
+  }
+
   async list(): Promise<ManagedStudioInstance[]> {
     const snapshot = await this.getProcessSnapshot();
     await this.sweepRegistry(snapshot);

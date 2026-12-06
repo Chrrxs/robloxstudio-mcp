@@ -20,15 +20,23 @@ export const BROKER_YIELD_PATH = '/broker/yield';
 export interface BrokerUsage {
   /** Studio plugin peers registered with this broker. */
   studioPeers: number;
+  /** Of those, playtest server and client peers. */
+  playtestPeers: number;
   /** Bridge requests still waiting on Studio. */
   pendingBridgeRequests: number;
-  /** Tool calls that outlived their response and are still running. */
+  /** Tool calls still running, including ones that answered "pending". */
   runningToolJobs: number;
+  /** Studio launches whose authorize/complete handles only this process holds. */
+  retainedLaunches: number;
 }
+
+/** Work that makes a detached broker refuse to hand its port over. */
+export type BrokerWork = 'http_requests' | 'studio_requests' | 'tool_jobs' | 'playtest' | 'studio_launch';
 
 export type BrokerYieldReply =
   | { yielding: true; drainMs: number }
-  | { yielding: false; reason: 'mcp_client_attached' };
+  | { yielding: false; reason: 'mcp_client_attached' }
+  | { yielding: false; reason: 'busy'; busy: BrokerWork[] };
 
 export interface BrokerDescription {
   pid: number;
@@ -50,6 +58,8 @@ export type BrokerDecision = 'stay' | 'exit-idle' | 'exit-yield';
 
 export interface BrokerLifetimeOptions {
   idleExitMs: number;
+  /** Reads what the broker is doing right now. */
+  usage: () => BrokerUsage;
   drainMs?: number;
   now?: () => number;
   pid?: number;
@@ -73,6 +83,7 @@ export class BrokerLifetime implements BrokerControl {
   readonly idleExitMs: number;
   readonly drainMs: number;
   private readonly now: () => number;
+  private readonly usage: () => BrokerUsage;
   private readonly pid: number;
   private detachedAt?: number;
   private yieldRequestedAt?: number;
@@ -85,6 +96,7 @@ export class BrokerLifetime implements BrokerControl {
     this.idleExitMs = options.idleExitMs;
     this.drainMs = options.drainMs ?? DEFAULT_BROKER_YIELD_DRAIN_MS;
     this.now = options.now ?? Date.now;
+    this.usage = options.usage;
     this.pid = options.pid ?? process.pid;
   }
 
@@ -109,22 +121,43 @@ export class BrokerLifetime implements BrokerControl {
     this.detachedAt ??= this.now();
   }
 
+  /**
+   * A new MCP server asks for the port. Only a detached broker with no work in
+   * progress agrees; the asker proxies meanwhile and asks again later, so the
+   * port changes hands only while nothing would be cut short.
+   */
   requestYield(): BrokerYieldReply {
     if (!this.detached) return { yielding: false, reason: 'mcp_client_attached' };
-    this.yieldRequestedAt ??= this.now();
+    if (this.yieldRequestedAt === undefined) {
+      const busy = this.workInProgress(this.usage());
+      if (busy.length > 0) return { yielding: false, reason: 'busy', busy };
+      this.yieldRequestedAt = this.now();
+    }
     return { yielding: true, drainMs: Math.max(0, this.yieldRequestedAt + this.drainMs - this.now()) };
   }
 
   /** Records current usage and says whether a detached broker should exit now. */
-  evaluate(usage: BrokerUsage): BrokerDecision {
+  evaluate(): BrokerDecision {
     const now = this.now();
-    const busy = this.inFlightClientRequests > 0 || usage.pendingBridgeRequests > 0;
-    if (busy || usage.studioPeers > 0 || usage.runningToolJobs > 0) this.lastUsedAt = now;
+    const usage = this.usage();
+    if (usage.studioPeers > 0 || this.workInProgress(usage).length > 0) this.lastUsedAt = now;
     if (!this.detached) return 'stay';
     if (this.yieldRequestedAt !== undefined) {
-      return !busy || now - this.yieldRequestedAt >= this.drainMs ? 'exit-yield' : 'stay';
+      // Requests that arrived after it agreed get a short drain, no more.
+      const draining = this.inFlightClientRequests > 0 || usage.pendingBridgeRequests > 0;
+      return !draining || now - this.yieldRequestedAt >= this.drainMs ? 'exit-yield' : 'stay';
     }
     return now - this.lastUsedAt >= this.idleExitMs ? 'exit-idle' : 'stay';
+  }
+
+  private workInProgress(usage: BrokerUsage): BrokerWork[] {
+    const work: BrokerWork[] = [];
+    if (this.inFlightClientRequests > 0) work.push('http_requests');
+    if (usage.pendingBridgeRequests > 0) work.push('studio_requests');
+    if (usage.runningToolJobs > 0) work.push('tool_jobs');
+    if (usage.playtestPeers > 0) work.push('playtest');
+    if (usage.retainedLaunches > 0) work.push('studio_launch');
+    return work;
   }
 
   describe(): BrokerDescription {
@@ -140,7 +173,7 @@ export class BrokerLifetime implements BrokerControl {
 
 /**
  * Asks the broker that owns `baseUrl` to hand its port over. Resolves undefined
- * when the owner does not answer, predates this protocol or refuses.
+ * when the owner does not answer or predates this protocol.
  */
 export async function requestBrokerYield(
   baseUrl: string,
@@ -159,7 +192,14 @@ export async function requestBrokerYield(
     if (body.yielding === true && 'drainMs' in body && typeof body.drainMs === 'number') {
       return { yielding: true, drainMs: body.drainMs };
     }
-    return body.yielding === false ? { yielding: false, reason: 'mcp_client_attached' } : undefined;
+    if (body.yielding !== false) return undefined;
+    if ('reason' in body && body.reason === 'busy') {
+      const busy = 'busy' in body && Array.isArray(body.busy)
+        ? body.busy.filter((work): work is BrokerWork => typeof work === 'string')
+        : [];
+      return { yielding: false, reason: 'busy', busy };
+    }
+    return { yielding: false, reason: 'mcp_client_attached' };
   } catch {
     return undefined;
   }

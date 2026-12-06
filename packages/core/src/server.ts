@@ -9,7 +9,7 @@ import { createHttpServer, listenWithRetry, TOOL_HANDLERS } from './http-server.
 import type { HttpSecurityOptions, RobloxStudioHttpApp } from './http-server.js';
 import { resolveAuthToken } from './auth.js';
 import { RobloxStudioTools } from './tools/index.js';
-import { BridgeService } from './bridge-service.js';
+import { BridgeService, isRuntimeRole } from './bridge-service.js';
 import { ProxyBridgeService } from './proxy-bridge-service.js';
 import type { ToolDefinition } from './tools/definitions.js';
 import { createToolServer } from './mcp-runtime.js';
@@ -90,7 +90,19 @@ export class RobloxStudioMCPServer {
     const ownerUrl = `http://localhost:${basePort}`;
     // Only a server behind the stdio relay survives its MCP host's kill; any
     // other exits with its MCP client as before.
-    const lifetime = new BrokerLifetime({ idleExitMs: runningBehindStdioRelay() ? brokerIdleExitMsFromEnv() : 0 });
+    const lifetime = new BrokerLifetime({
+      idleExitMs: runningBehindStdioRelay() ? brokerIdleExitMsFromEnv() : 0,
+      usage: () => {
+        const peers = this.bridge.getPeers();
+        return {
+          studioPeers: peers.length,
+          playtestPeers: peers.filter((peer) => isRuntimeRole(peer.role)).length,
+          pendingBridgeRequests: this.bridge.getPendingRequestCount(),
+          runningToolJobs: this.tools.runningToolJobCount(),
+          retainedLaunches: this.tools.retainedLaunchCount(),
+        };
+      },
+    });
 
     // Try to bind as primary on basePort only — secondary sessions must NOT
     // claim a different "primary" port, because Studio connects its delivery
@@ -102,7 +114,7 @@ export class RobloxStudioMCPServer {
     // (Roblox/studio-rust-mcp-server, main.rs:43).
     try {
       primaryApp = createHttpServer(this.tools, this.bridge, this.allowedToolNames, this.config, security, lifetime);
-      const result = await this.bindPrimaryPort(primaryApp, host, basePort, ownerUrl, auth.token);
+      const result = await this.bindPrimaryPort(primaryApp, host, basePort, ownerUrl, auth.token, true);
       httpHandle = result.server;
       boundPort = result.port;
       console.error(`HTTP server listening on ${host}:${boundPort} for Studio plugin (primary mode)`);
@@ -156,7 +168,7 @@ export class RobloxStudioMCPServer {
         const candidateTools = new RobloxStudioTools(candidateBridge);
         const candidateApp = createHttpServer(candidateTools, candidateBridge, this.allowedToolNames, this.config, security, lifetime);
         try {
-          const result = await this.bindPrimaryPort(candidateApp, host, basePort, ownerUrl, auth.token);
+          const result = await this.bindPrimaryPort(candidateApp, host, basePort, ownerUrl, auth.token, false);
           // Bind succeeded — atomically swap to primary mode (synchronous from here).
           // Stop the proxy bridge's background refresh before dropping the reference
           // so its setInterval doesn't keep the object alive past the swap.
@@ -268,11 +280,7 @@ export class RobloxStudioMCPServer {
     // new MCP server asks for the port.
     const lifetimeInterval = setInterval(() => {
       if (bridgeMode !== 'primary') return;
-      const decision = lifetime.evaluate({
-        studioPeers: this.bridge.getPeers().length,
-        pendingBridgeRequests: this.bridge.getPendingRequestCount(),
-        runningToolJobs: this.tools.runningToolJobCount(),
-      });
+      const decision = lifetime.evaluate();
       if (decision === 'exit-idle') void shutdown(`broker unused for ${lifetime.idleExitMs} ms after its MCP client disconnected`);
       else if (decision === 'exit-yield') void shutdown(`handing port ${boundPort} to a new MCP server`);
     }, Math.min(1000, Math.max(50, Math.floor(lifetime.idleExitMs / 4) || 1000)));
@@ -303,7 +311,8 @@ export class RobloxStudioMCPServer {
 
   /**
    * Binds the Studio port. When it is taken by a broker whose MCP client has
-   * gone, asks that broker to hand it over and waits for it to do so.
+   * gone, asks that broker to hand it over and waits for it to do so. A broker
+   * with work in progress refuses; the caller proxies and asks again later.
    */
   private async bindPrimaryPort(
     app: RobloxStudioHttpApp,
@@ -311,11 +320,18 @@ export class RobloxStudioMCPServer {
     port: number,
     ownerUrl: string,
     authToken: string | undefined,
+    reportBusyOwner: boolean,
   ): Promise<{ server: http.Server; port: number }> {
     try {
       return await listenWithRetry(app, host, port, 1);
     } catch (error) {
       const reply = await requestBrokerYield(ownerUrl, authToken);
+      if (reply?.yielding === false && reply.reason === 'busy' && reportBusyOwner) {
+        console.error(
+          `Port ${port} is held by a Studio broker whose MCP client has gone, but it is busy (${reply.busy.join(', ')}); ` +
+          'forwarding to it until it is idle, then taking the port over',
+        );
+      }
       if (!reply?.yielding) throw error;
       console.error(`Port ${port} is held by a Studio broker whose MCP client has gone; taking the port over`);
       const deadline = Date.now() + reply.drainMs + YIELD_BIND_SLACK_MS;

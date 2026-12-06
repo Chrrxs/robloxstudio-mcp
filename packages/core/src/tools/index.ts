@@ -1608,7 +1608,12 @@ export class RobloxStudioTools {
     return this.instanceManager.getLifecycleCapabilities();
   }
 
-  /** Tool calls that answered "pending" and are still running. */
+  /** Studio launches whose authorize/complete handles only this process holds. */
+  retainedLaunchCount(): number {
+    return this.instanceManager.retainedLaunchCount();
+  }
+
+  /** Tool calls still running, including ones that answered "pending". */
   runningToolJobCount(): number {
     let running = 0;
     for (const job of this.toolJobs.values()) if (job.outcome === undefined) running++;

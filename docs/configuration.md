@@ -162,12 +162,18 @@ client. `/health` reports `broker.mcpClient: "detached"` meanwhile, and its log
 moves to `robloxstudio-mcp-broker-<port>.log` in the system temp directory.
 
 A server whose MCP client has gone never keeps the port from one that has a
-client. A new session (such as omp restarting the server, which rebuilds the
-dev checkout) asks it for the port; it finishes in-flight requests for up to 10
-seconds, exits, and the new session takes the port and installs its plugin.
-Studio reconnects to the new owner. A port owner whose client is still attached
-never hands the port over, so sessions on the same port do not take it from each
-other. `SIGTERM`, `SIGINT` and `SIGHUP` still shut the server down at once.
+client for long. A new session (such as omp restarting the server, which
+rebuilds the dev checkout) asks it for the port. While it has work in progress
+(an HTTP request, a Studio request or tool call still running, a playtest, or a
+Studio launch waiting for Carbon to authorize or complete it) it refuses, and
+the new session forwards to it and asks again every few seconds. Once idle it
+agrees, finishes requests that arrived meanwhile for up to 10 seconds, and
+exits; the new session takes the port and installs its plugin. Connected
+Studios reconnect to the new owner with the same instance IDs, and managed
+Studio launches carry over through the on-disk instance registry. A port owner
+whose client is still attached never hands the port over, so sessions on the
+same port do not take it from each other. `SIGTERM`, `SIGINT` and `SIGHUP` still
+shut the server down at once.
 
 Set `ROBLOX_STUDIO_BROKER_IDLE_EXIT_MS=0` to end the server with its MCP client
 as before. On Windows the server always does.

@@ -11,6 +11,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
@@ -41,12 +42,13 @@ async function freePort() {
   return port;
 }
 
-function startServer(port, label) {
+function startServer(port, label, extraEnv = {}) {
   const env = {
     ...process.env,
     ROBLOX_STUDIO_PORT: String(port),
     ROBLOX_STUDIO_AUTH_TOKEN: token,
     ROBLOX_STUDIO_BROKER_IDLE_EXIT_MS: String(IDLE_EXIT_MS),
+    ...extraEnv,
   };
   delete env.ROBLOX_STUDIO_NO_AUTH;
   delete env.ROBLOX_STUDIO_REQUIRE_PRIMARY;
@@ -236,7 +238,44 @@ async function posixScenarios() {
   }
 
   {
-    // 7. SIGTERM ends a detached broker at once.
+    // 7. A detached broker with work in flight keeps the port: the new server
+    // forwards to it, and takes the port once that work is done.
+    const port = await freePort();
+    const old = startServer(port, 'busy server');
+    const oldPid = await attachClient(port, old);
+    await closeLikeMcpHost(old);
+    const slow = http.request({
+      host: '127.0.0.1', port, method: 'POST', path: '/mcp/manage_instance',
+      headers: { 'Content-Type': 'application/json', 'Content-Length': '64', 'X-MCP-Auth': token },
+    });
+    const answered = new Promise((resolve, reject) => {
+      slow.once('response', (response) => { response.resume(); response.once('end', () => resolve(response.statusCode)); });
+      slow.once('error', reject);
+    });
+    const head = '{"action":"status",';
+    slow.write(head);
+    await delay(300);
+    const next = startServer(port, 'waiting server', { ROBLOX_STUDIO_PROXY_PROMOTION_INTERVAL_MS: '200' });
+    await next.waitForLog(/running on stdio/);
+    assert.match(next.stderr(), /busy \(http_requests\)/, 'the busy broker refuses the port');
+    assert.match(next.stderr(), /entering proxy mode/, 'the new server forwards to the busy broker');
+    await delay(1_500);
+    assert.equal(alive(oldPid), true, 'the busy broker keeps running');
+    assert.equal((await health(port))?.broker?.pid, oldPid, 'the busy broker keeps the port');
+    slow.end('"launch_id":"broker-lifetime-test"}'.padEnd(64 - head.length, ' '));
+    assert.equal(await answered, 200, 'the in-flight request completes');
+    await next.waitForLog(/Promoted from proxy to primary/);
+    await waitFor(async () => !alive(oldPid), 'the idle broker to hand over the port');
+    const owner = await health(port);
+    assert.equal(owner?.broker?.mcpClient, 'attached');
+    brokerPids.add(owner.broker.pid);
+    next.child.kill('SIGTERM');
+    await next.exited;
+    console.log('a busy detached broker keeps the port until its work is done, then hands it over');
+  }
+
+  {
+    // 8. SIGTERM ends a detached broker at once.
     const port = await freePort();
     const server = startServer(port, 'detached server');
     const pid = await attachClient(port, server);

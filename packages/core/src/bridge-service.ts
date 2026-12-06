@@ -508,7 +508,7 @@ function roleOrder(role: string): number {
   const client = /^client-(\d+)$/.exec(role);
   return client ? 2 + Number(client[1]) : Number.MAX_SAFE_INTEGER;
 }
-function isRuntimeRole(role: string): boolean {
+export function isRuntimeRole(role: string): boolean {
   return role === 'server' || /^client-\d+$/.test(role);
 }
 
