@@ -172,12 +172,13 @@ local function scenario(name, options, run)
         return true
       end,
       CaptureToBufferSync = function()
+        engine.snapshots += 1
+        if options.missSnapshot and options.missSnapshot(engine.snapshots) then return nil end
         if engine.capturing then engine.cache = visibleFrames() end
         if options.snapshotFails and engine.exporting then error('fixture export failed') end
         -- An empty live slot exports as an empty buffer.
         if options.emptySnapshot and engine.exporting then return buffer.create(0) end
         table.insert(views, engine.cache)
-        engine.snapshots += 1
         local data = buffer.create(4)
         buffer.writeu32(data, 0, #views)
         return data
@@ -299,6 +300,26 @@ scenario('recording peer with history', { recording = true, history = 10 }, func
   local result = t.handler.captureMicroProfiler(captureRequest)
   checkStream(t, result, true)
   if not t.engine.capturing then t.fail('a recording peer keeps recording after the capture') end
+end)
+
+for _, missed in { 1, 2 } do
+  scenario('recording peer misses snapshot ' .. missed, {
+    recording = true, history = 10, missSnapshot = function(n) return n == missed end,
+  }, function(t)
+    local result = t.handler.captureMicroProfiler(captureRequest)
+    checkStream(t, result, true)
+    if not t.engine.capturing then t.fail('a short live read must not pause an existing recording') end
+  end)
+end
+
+scenario('only one readable snapshot', {
+  recording = true, history = 10, missSnapshot = function(n) return n > 1 end,
+}, function(t)
+  local result = t.handler.captureMicroProfiler(captureRequest)
+  if result.error ~= 'micro_profiler_snapshot_failed' then t.fail('one sample cannot establish capture state') end
+  if not t.engine.capturing or t.engine.frameLimit ~= 77 or t.engine.streamStarts ~= 0 then
+    t.fail('the peer is untouched when its capture state is unknown')
+  end
 end)
 
 scenario('first frames carry no scope events', { warmupFrames = 5, startLagFrames = 3 }, function(t)

@@ -10,9 +10,19 @@ const libmpSource = readFileSync(new URL('../../studio-plugin/include/LibMP.lua'
 export const LIBMP_PRELUDE = `
 local LibMP = require(game:GetService("ReplicatedStorage"):WaitForChild("${LIBMP_MODULE_NAME}", 20))
 local Control = LibMP.Control
+local function liveSnapshot()
+  -- LibMP returns nil on a short copy of the changing live slot. Sample
+  -- another frame, but never substitute an empty frame for a failed read.
+  for attempt = 1, 3 do
+    if attempt > 1 then task.wait() end
+    local data = Control:CaptureToBufferSync()
+    if data ~= nil then return data end
+  end
+  error("LibMP could not copy the live MicroProfiler slot in three attempts")
+end
 local function newest()
   local started = os.clock()
-  local data = Control:CaptureToBufferSync()
+  local data = liveSnapshot()
   local session = LibMP.Session.OpenFromBuffer(data)
   local maxId, minId = session:GetFrameIdMax(), session:GetFrameIdMin()
   local absolute = 0

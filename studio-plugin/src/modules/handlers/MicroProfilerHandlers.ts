@@ -271,21 +271,28 @@ function readNewestFrame(LibMP: LibMPLike, checkEvents = false): NewestFrame | u
 // ID advances. Studio peers start with capture paused. This must run before the
 // tool calls EnableProfiler: on a fresh peer EnableProfiler alone starts frames
 // recording, which would read as a peer that was already recording.
-function detectRecording(LibMP: LibMPLike): PriorCaptureState {
-	const first = readNewestFrame(LibMP);
-	if (first === undefined) return { recording: false, boundaryAbsolute: 0 };
+function detectRecording(LibMP: LibMPLike): PriorCaptureState | undefined {
+	let first = readNewestFrame(LibMP);
+	let paused: PriorCaptureState | undefined;
 	const deadline = os.clock() + RECORDING_PROBE_SECONDS;
 	let waitSeconds: number | undefined;
 	while (os.clock() < deadline) {
 		task.wait(waitSeconds);
 		waitSeconds = RECORDING_PROBE_INTERVAL_SECONDS;
 		const latest = readNewestFrame(LibMP);
-		if (latest === undefined) break;
+		// LibMP can return nil if the live slot changes while it is copied.
+		// A missed read is not evidence that it is safe to pause this peer.
+		if (latest === undefined) continue;
+		if (first === undefined) {
+			first = latest;
+			continue;
+		}
 		if (latest.absolute !== first.absolute) {
 			return { recording: true, boundaryAbsolute: latest.absolute };
 		}
+		paused = { recording: false, boundaryAbsolute: first.absolute };
 	}
-	return { recording: false, boundaryAbsolute: first.absolute };
+	return paused;
 }
 
 function streamApi(LibMP: LibMPLike): LibMPExperimentalV1 | undefined {
@@ -321,6 +328,13 @@ function beginRecording(LibMP: LibMPLike, requestedDurationMs?: number): Recordi
 	// something else is already recording, keep it recording; otherwise pause
 	// again after the capture.
 	const prior = detectRecording(LibMP);
+	if (prior === undefined) {
+		return {
+			error: "micro_profiler_snapshot_failed",
+			message: "Could not read two MicroProfiler snapshots to determine whether this peer is recording. Capture state was not changed.",
+			backend,
+		};
+	}
 	const notes: string[] = [];
 
 	const [frameLimitOk, frameLimitResult] = safeCall(() => LibMP.Control.SetFrameLimit(HISTORY_FRAME_LIMIT));

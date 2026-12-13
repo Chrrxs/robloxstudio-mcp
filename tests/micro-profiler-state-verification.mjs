@@ -62,7 +62,7 @@ return { waits_until_new_frame = waits, read_ms = reads }`,
   // Does changing the frame limit clear counter history (LibMP docs say so)?
   counter_history: `
 local function counterSamples()
-  local session = LibMP.Session.OpenFromBuffer(Control:CaptureToBufferSync())
+  local session = LibMP.Session.OpenFromBuffer(liveSnapshot())
   local id = session:FindCounterId("**/Luau/heap")
   if id == 0 then id = session:FetchCounterIds()[1] or 0 end
   local count = if id ~= 0 then #session:FetchCounterSamples(id) else -1
