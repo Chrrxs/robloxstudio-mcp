@@ -60,6 +60,38 @@ describe('ManagedInstanceRegistry lock lifecycle', () => {
 });
 
 describe('ManagedInstanceRegistry process observation', () => {
+  test('counts a same-millisecond transition to missing once across repeated sweeps', async () => {
+    const registryDir = await fs.mkdtemp(path.join(os.tmpdir(), 'robloxstudio-mcp-sweep-test-'));
+    const registry = new ManagedInstanceRegistry(registryDir);
+    const sweep = (observedAt: number) => registry.listOpen({
+      currentBootId: 'boot-1',
+      confirmedExitMisses: 2,
+      confirmedExitGraceMs: 0,
+      observeProcess: () => ({ status: 'not_running', observedAt, reason: 'missing' }),
+    });
+
+    try {
+      await registry.upsert({
+        version: 1,
+        recordId: 'same-tick',
+        source: 'local_file',
+        nativeProcessId: 7700,
+        exe: 'RobloxStudioBeta.exe',
+        args: [],
+        launchedAt: 2000,
+        bootId: 'boot-1',
+        processObservationStatus: 'running',
+        lastProcessObservationAt: 2000,
+      });
+      const missed = [{ consecutiveConfirmedMisses: 1, firstConfirmedMissAt: 2000 }];
+      expect(await sweep(2000)).toMatchObject(missed);
+      expect(await sweep(2000)).toMatchObject(missed);
+      expect(await sweep(2001)).toEqual([]);
+    } finally {
+      await fs.rm(registryDir, { recursive: true, force: true });
+    }
+  });
+
   test('a sweep observation older than the record leaves a live launch open', async () => {
     const registryDir = await fs.mkdtemp(path.join(os.tmpdir(), 'robloxstudio-mcp-sweep-test-'));
     const registry = new ManagedInstanceRegistry(registryDir);

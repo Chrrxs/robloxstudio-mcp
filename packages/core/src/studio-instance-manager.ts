@@ -3066,8 +3066,10 @@ export class StudioInstanceManager {
       return;
     }
 
+    // Authorization and the first miss can share a millisecond. Only deduplicate repeated misses.
+    const isNewMiss = record.processObservationStatus !== 'not_running' || previousObservationAt !== observation.observedAt;
     record.processObservationStatus = 'not_running';
-    if (previousObservationAt !== observation.observedAt) {
+    if (isNewMiss) {
       record.consecutiveConfirmedMisses = (record.consecutiveConfirmedMisses ?? 0) + 1;
       record.firstConfirmedMissAt ??= observation.observedAt;
     }

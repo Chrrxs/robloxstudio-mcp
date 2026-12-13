@@ -776,6 +776,8 @@ describe('Smoke', () => {
   test('identity-required launch retains ownership until explicitly completed', async () => {
     const registryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'robloxstudio-mcp-registry-'));
     const registry = new ManagedInstanceRegistry(registryDir);
+    // Reproduce #195: the crash snapshot and authorization have the same Date.now().
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
     const liveProcessIds = new Set<number>();
     const resumed: number[] = [];
     const released: number[] = [];
@@ -893,6 +895,7 @@ describe('Smoke', () => {
       expect(released).toEqual([7656]);
       expect(stopped).toEqual([7656, 7656, 7656]);
     } finally {
+      jest.useRealTimers();
       fs.rmSync(registryDir, { recursive: true, force: true });
     }
   });
@@ -1577,6 +1580,7 @@ describe('Smoke', () => {
       observedAt = record.launchedAt + 1000;
 
       await manager.refresh(record);
+      await manager.refresh(record); // Replaying the same missing snapshot is not a second miss.
       expect(record.closedAt).toBeUndefined();
       expect(record.consecutiveConfirmedMisses).toBe(1);
 

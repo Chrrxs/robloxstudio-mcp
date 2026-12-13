@@ -518,16 +518,17 @@ export class ManagedInstanceRegistry {
         continue;
       }
 
-      const isNewObservation = previousObservationAt !== observation.observedAt;
+      // A first miss can share the running observation's timestamp, just as in the in-memory manager.
+      const isNewMiss = parsed.processObservationStatus !== 'not_running' || previousObservationAt !== observation.observedAt;
       parsed.processObservationStatus = 'not_running';
-      if (previousObservationAt !== observation.observedAt) {
+      if (isNewMiss) {
         parsed.consecutiveConfirmedMisses = (parsed.consecutiveConfirmedMisses ?? 0) + 1;
         parsed.firstConfirmedMissAt ??= observation.observedAt;
       }
       const requiredMisses = options.confirmedExitMisses ?? DEFAULT_CONFIRMED_EXIT_MISSES;
       const graceMs = options.confirmedExitGraceMs ?? DEFAULT_CONFIRMED_EXIT_GRACE_MS;
       const confirmedAbsent = observation.reason === 'identity_mismatch' || (
-        isNewObservation &&
+        isNewMiss &&
         (parsed.consecutiveConfirmedMisses ?? 0) >= requiredMisses &&
         observation.observedAt - (parsed.firstConfirmedMissAt ?? observation.observedAt) >= graceMs
       );
