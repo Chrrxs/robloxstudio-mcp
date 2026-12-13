@@ -25,6 +25,9 @@ export interface ServerConfig {
   name: string;
   version: string;
   tools: ToolDefinition[];
+  /** Agent presentation is local to the stdio connection, never the shared broker. */
+  compact?: boolean;
+  deferTools?: boolean;
   /**
    * Installs this edition's Studio plugin. Runs only when this process owns the
    * Studio port: the plugin connects to the port owner, which accepts only its
@@ -207,6 +210,8 @@ export class RobloxStudioMCPServer {
         getTools: () => this.tools,
         allowedTools: this.allowedToolNames,
         era: context.era,
+        compact: this.config.compact,
+        deferTools: this.config.deferTools,
         invoke: async (tools, name, args, invocation) => {
           const handler = TOOL_HANDLERS[name];
           if (!handler) throw new Error(`Unknown tool: ${name}`);

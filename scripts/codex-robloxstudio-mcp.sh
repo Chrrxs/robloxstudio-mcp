@@ -97,7 +97,9 @@ if [[ "${ROBLOXSTUDIO_MCP_SKIP_BUILD:-}" != "1" ]]; then
 	npm run build:plugin >&2
 fi
 
-server_args=()
+# Codex can keep a fixed tool list for the session. Use compact responses
+# without requiring support for mid-session tool registration.
+server_args=(--compact)
 if [[ "${ROBLOXSTUDIO_MCP_SKIP_AUTO_INSTALL_PLUGIN:-}" != "1" ]]; then
 	server_args+=(--auto-install-plugin)
 fi

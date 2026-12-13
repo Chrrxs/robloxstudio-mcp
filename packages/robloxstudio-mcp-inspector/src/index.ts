@@ -29,6 +29,8 @@ if (installBundledOnly || installWithFallback) {
     name: 'robloxstudio-mcp-inspector',
     version: VERSION,
     tools: getReadOnlyTools(),
+    compact: process.argv.includes('--compact'),
+    deferTools: process.argv.includes('--defer-tools'),
     installStudioPlugin: autoInstallPlugin
       ? () => installBundledPlugin({
         sourcePath: pluginPath,

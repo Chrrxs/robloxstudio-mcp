@@ -123,15 +123,15 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       properties: {
         path: {
           type: 'string',
-          description: 'Subtree root; defaults to Workspace.'
+          description: 'Root; omit for service overview.'
         },
         maxDepth: {
           type: 'number',
-          description: 'Maximum descendant depth; defaults to 3.'
+          description: 'Expand through depth N; list next level too. Default 3.'
         },
         scriptsOnly: {
           type: 'boolean',
-          description: 'Return only scripts; defaults to false.'
+          description: 'Scripts and folders only. Default false.'
         },
         instance_id: {
           type: 'string',
@@ -1308,7 +1308,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: 'get_connected_instances',
     category: 'read',
-    description: 'Use to discover standalone Studio Instances and role-suffixed temporary Instances nested within multiplayer groups.',
+    description: 'Use to list Studio instances and multiplayer peer IDs.',
     inputSchema: {
       type: 'object',
       properties: {}

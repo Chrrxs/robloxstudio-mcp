@@ -38,6 +38,8 @@ if (installBundledOnly || installWithFallback) {
     name: 'robloxstudio-mcp',
     version: VERSION,
     tools: getAllTools(),
+    compact: process.argv.includes('--compact'),
+    deferTools: process.argv.includes('--defer-tools'),
     installStudioPlugin: autoInstallPlugin
       ? () => installBundledPlugin({
         sourcePath: flagValue('--plugin-path'),

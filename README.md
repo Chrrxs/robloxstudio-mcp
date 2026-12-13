@@ -60,6 +60,12 @@ See the [complete tool list](packages/core/src/tools/definitions.ts).
 
 Choose your MCP client below. Each setup installs the matching Studio plugin automatically.
 
+For coding agents, append `--compact` to the server arguments for shorter
+searches, trees, source reads and Luau results. If the client refreshes tools
+on `notifications/tools/list_changed`, also append `--defer-tools` to load
+specialized tools on demand. Reconnect the client after changing these flags.
+[How it works](docs/token-efficiency.md#agent-options).
+
 <details>
 <summary>Codex CLI</summary>
 

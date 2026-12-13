@@ -2,13 +2,33 @@
 
 Version 3.0 treats the MCP wire surface as a budgeted public API.
 
+## Agent options
+
+The two stdio flags work independently in both editions. They do not change
+the shared HTTP broker, the Studio plugin, or other clients.
+
+- `--compact` returns a single text block instead of a JSON object for common
+  reads and simple Luau values. Trees use indentation and canonical path suffixes;
+  `+N children` marks unexpanded children. Search hits use `line:column`, with
+  `line-` for context. Source reads keep line numbers, indentation and revisions.
+  These tools omit `outputSchema`. Errors, path warnings, media, pending jobs and
+  unrecognized result shapes keep their normal envelopes. Omit the flag for
+  clients that parse JSON. The development Codex launcher uses `--compact`.
+- `--defer-tools` advertises the common editing and playtest tools plus
+  `load_tool`. Its `name` enum lists the other tools available to this connection.
+  For example, call `load_tool` with `{"name":"capture_micro_profiler"}` and
+  then call `capture_micro_profiler` normally. Loading never runs the tool.
+  It registers the original schema and permission hints until disconnect.
+  Only use this option if the client handles `notifications/tools/list_changed`;
+  clients with a static catalog should use `--compact` alone.
+
 ## Catalog budget
 
-The regression test caps the serialized public catalog at 52,300 characters,
+The regression test caps the serialized default catalog at 53,552 characters,
 tool descriptions at 120 characters, and argument descriptions at 64 characters.
-It also requires structured output schemas for every tool except the
-Markdown-returning `get_roblox_docs` tool. Change the budget only as an explicit
-API decision.
+The default catalog requires structured output schemas for every tool except
+the Markdown-returning `get_roblox_docs` tool. The compact, deferred catalog
+has its own 26,000-character cap. Change budgets only as an explicit API decision.
 
 ## Advertisement contract
 
