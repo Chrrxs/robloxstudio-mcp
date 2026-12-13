@@ -181,16 +181,17 @@ describe('video recorder helpers', () => {
 
     // A stand-in ffmpeg that logs its arguments and answers the probe's queries,
     // as a current build or one missing what the recording needs.
-    type FakeBuild = 'current' | 'no-x11grab' | 'pre-4.4' | 'pre-5.1';
+    type FakeBuild = 'current' | 'stream-spec' | 'no-x11grab' | 'pre-4.4' | 'pre-5.1';
     function fakeFfmpeg(build: FakeBuild = 'current'): { ffmpegPath: string; calls: () => string[] } {
       const ffmpegPath = path.join(directory, `ffmpeg-${build}`);
       const log = path.join(directory, 'calls.log');
       const x11grab = build === 'no-x11grab'
         ? `echo "Unknown format 'x11grab'."`
         : `printf 'Demuxer x11grab [X11 screen capture, using XCB]:\\nxcbgrab indev AVOptions:\\n${build === 'pre-4.4' ? '' : '  -window_id         <int>        .D......... Window to capture.\\n'}  -x                 <int>        .D......... Initial x coordinate.\\n'`;
+      const fpsMode = build === 'stream-spec' ? '-fps_mode[:<stream_spec>]' : '-fps_mode';
       const long = build === 'pre-5.1'
         ? "printf -- '-vsync              set video sync method globally\\n'"
-        : "printf -- '-vsync              set video sync method globally; deprecated, use -fps_mode\\n-fps_mode           set framerate mode for matching video streams; overrides vsync\\n'";
+        : `printf -- '-vsync              set video sync method globally; deprecated, use -fps_mode\\n${fpsMode}  set framerate mode for matching video streams; overrides vsync\\n'`;
       fs.writeFileSync(ffmpegPath, [
         '#!/bin/sh',
         `echo "$*" >> '${log}'`,
@@ -204,10 +205,10 @@ describe('video recorder helpers', () => {
       return { ffmpegPath, calls: () => fs.readFileSync(log, 'utf8').trim().split('\n') };
     }
 
-    linuxOnly('finds x11grab and libx264 on native Linux without probing the Windows sources', async () => {
+    linuxOnly.each(['current', 'stream-spec'] as const)('finds x11grab and libx264 on native Linux without probing the Windows sources (%s)', async (build) => {
       Object.defineProperty(process, 'platform', { value: 'linux' });
       jest.spyOn(hostEnvironment, 'detectWslWindowsHost').mockReturnValue(false);
-      const { ffmpegPath, calls } = fakeFfmpeg();
+      const { ffmpegPath, calls } = fakeFfmpeg(build);
       const probe = await createFfmpegVideoBackend({ ROBLOX_STUDIO_FFMPEG: ffmpegPath }).probe();
       expect(probe).toEqual({ ok: true, ffmpegPath, encoder: 'libx264', sources: ['x11grab'] });
       expect(calls()).toEqual(['-hide_banner -h demuxer=x11grab', '-hide_banner -h long', '-hide_banner -encoders']);

@@ -506,7 +506,8 @@ export function createFfmpegVideoBackend(env: NodeJS.ProcessEnv = process.env): 
             return { ok: false, error: `ffmpeg (${ffmpegPath}) has no x11grab input device. ${ffmpegInstallHint(true)}` };
           }
           const options = (await runFfmpeg(ffmpegPath, ['-hide_banner', '-h', 'long'], PROBE_TIMEOUT_MS)).stdout.toString('utf8');
-          if (!/^\s*-window_id\s/m.test(demuxer) || !/^-fps_mode\s/m.test(options)) {
+          // Recent FFmpeg help includes the optional stream specifier in the option name.
+          if (!/^\s*-window_id\s/m.test(demuxer) || !/^-fps_mode(?:\[:<stream_spec>\])?\s/m.test(options)) {
             return { ok: false, error: `ffmpeg (${ffmpegPath}) is too old: its x11grab lacks -window_id or it lacks -fps_mode. ${ffmpegInstallHint(true)}` };
           }
           sources.push('x11grab');
