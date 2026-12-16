@@ -151,8 +151,20 @@ export class ManagedInstanceRegistry {
     this.dir = dir;
   }
 
-  async upsert(record: ManagedInstanceRegistryRecord): Promise<void> {
-    await this.withLock(() => this.writeRecordUnlocked(record));
+  async upsert(record: ManagedInstanceRegistryRecord): Promise<ManagedInstanceRegistryRecord> {
+    return this.withLock(async () => {
+      // A proxy can take its launch snapshot before Carbon completes ownership
+      // transfer, then attach the edit peer after it. Never put a released
+      // launch back on the orphan-cleanup list, even on a later status refresh.
+      if (record.processAuthorizationState !== 'released') {
+        const current = await this.readRecordUnlocked(record.recordId);
+        if (current?.processAuthorizationState === 'released') {
+          record = { ...record, processAuthorizationState: 'released' };
+        }
+      }
+      await this.writeRecordUnlocked(record);
+      return record;
+    });
   }
 
   async attachInstanceId(recordId: string, instanceId: string): Promise<void> {
@@ -340,8 +352,10 @@ export class ManagedInstanceRegistry {
     try {
       const parsed = JSON.parse(await fs.readFile(this.recordPath(recordId), 'utf8'));
       return isRecord(parsed) ? parsed : undefined;
-    } catch {
-      return undefined;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      // An unreadable file is not evidence that ownership was never released.
+      throw error;
     }
   }
 

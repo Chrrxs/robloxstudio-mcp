@@ -11,10 +11,11 @@ using System.Threading;
 // Only job membership establishes ownership. Names select grace policy, never ownership.
 public sealed class StudioWorkerJob : IDisposable
 {
-    const uint KillOnClose = 0x2000;
     const uint Query = 4, Assign = 1, Synchronize = 0x100000, QueryProcess = 0x1000;
     const uint WaitTimeout = 258, WaitFailed = 0xffffffff;
     IntPtr job;
+    readonly bool ownsJob;
+    bool stopAttempted;
 
     [StructLayout(LayoutKind.Sequential)] struct BasicLimits {
         public long ProcessTime, JobTime; public uint Flags;
@@ -45,8 +46,6 @@ public sealed class StudioWorkerJob : IDisposable
     static extern IntPtr CreateJobObjectW(IntPtr attributes, string name);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr OpenJobObjectW(uint access, bool inherit, string name);
-    [DllImport("kernel32.dll", SetLastError = true)]
-    static extern bool SetInformationJobObject(IntPtr job, int type, IntPtr data, uint size);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool QueryInformationJobObject(IntPtr job, int type, IntPtr data, uint size, out uint returned);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -84,7 +83,7 @@ public sealed class StudioWorkerJob : IDisposable
         if (name == null || !Regex.IsMatch(name, @"\ALocal\\RsmcpStudioWorker-[a-f0-9]{32}\z"))
             throw new ArgumentException("Invalid Studio test worker job name");
     }
-    StudioWorkerJob(IntPtr handle) { job = handle; }
+    StudioWorkerJob(IntPtr handle, bool owner) { job = handle; ownsJob = owner; }
     public static StudioWorkerJob Create(string name, bool requireOuterJob) {
         ValidateName(name);
         bool contained;
@@ -95,15 +94,10 @@ public sealed class StudioWorkerJob : IDisposable
         if (handle == IntPtr.Zero) throw Error(error, "Creating Studio worker job");
         try {
             if (error == 183) throw new InvalidOperationException("Studio worker job name already exists");
-            var limits = new ExtendedLimits(); limits.Basic.Flags = KillOnClose;
-            int size = Marshal.SizeOf(typeof(ExtendedLimits));
-            IntPtr data = Marshal.AllocHGlobal(size);
-            try {
-                Marshal.StructureToPtr(limits, data, false);
-                if (!SetInformationJobObject(handle, 9, data, (uint)size)) throw Error("Configuring Studio worker job");
-            } finally { Marshal.FreeHGlobal(data); }
+            // Default limits contain the tree without breakaway or an
+            // implicit kill that would bypass the credential guard on EOF.
             ValidateHandle(handle);
-            return new StudioWorkerJob(handle);
+            return new StudioWorkerJob(handle, true);
         } catch { CloseHandle(handle); throw; }
     }
     static void ValidateHandle(IntPtr handle) {
@@ -115,15 +109,15 @@ public sealed class StudioWorkerJob : IDisposable
         try {
             uint returned;
             if (!QueryInformationJobObject(handle, 9, data, (uint)size, out returned)) throw Error("Checking Studio worker job limits");
-            if (returned != size || ((ExtendedLimits)Marshal.PtrToStructure(data, typeof(ExtendedLimits))).Basic.Flags != KillOnClose)
-                throw new InvalidOperationException("Studio worker job must retain kill-on-close without breakaway");
+            if (returned != size || ((ExtendedLimits)Marshal.PtrToStructure(data, typeof(ExtendedLimits))).Basic.Flags != 0)
+                throw new InvalidOperationException("Studio worker job must not allow breakaway or implicit termination");
         } finally { Marshal.FreeHGlobal(data); }
     }
     public static StudioWorkerJob Open(string name) {
         ValidateName(name);
         IntPtr handle = OpenJobObjectW(Query | Assign, false, name);
         if (handle == IntPtr.Zero) throw Error("Opening Studio worker job");
-        try { ValidateHandle(handle); return new StudioWorkerJob(handle); }
+        try { ValidateHandle(handle); return new StudioWorkerJob(handle, false); }
         catch { CloseHandle(handle); throw; }
     }
     uint[] ProcessIds() {
@@ -210,7 +204,7 @@ public sealed class StudioWorkerJob : IDisposable
         bool previouslyIdle = false;
         bool reportedInstallerWait = false;
         bool reportedPredicateFailure = false;
-        bool deferredUpdate = false;
+        if (!ownsJob) throw new InvalidOperationException("Only the owning Studio worker can drain its job");
         long blockedSince = -1, nextBlockedCheck = 0;
         while (true) {
             bool installing = false;
@@ -224,7 +218,13 @@ public sealed class StudioWorkerJob : IDisposable
                 }
             } finally { foreach (IntPtr handle in handles) CloseHandle(handle); }
             // Replacement installers inherit this job too. Require two idle observations.
-            if (!installing && previouslyIdle) break;
+            if (!installing && previouslyIdle) {
+                // Waiting for a refresh can outlast the interval between an
+                // installer and its replacement. Check again under the locks.
+                if (TerminateOwned(drainTimeoutMs, installers)) return false;
+                previouslyIdle = false;
+                continue;
+            }
             previouslyIdle = !installing;
             if (installing && !reportedInstallerWait) {
                 try {
@@ -252,8 +252,8 @@ public sealed class StudioWorkerJob : IDisposable
                     if (blockedSince < 0) blockedSince = clock.ElapsedMilliseconds;
                     if (clock.ElapsedMilliseconds - blockedSince >= blockedConfirmMs) {
                         TryReport("Owned Studio installer is blocked on background downloads that cannot run for this account; terminating it instead of waiting out the grace.");
-                        deferredUpdate = true;
-                        break;
+                        TerminateOwned(drainTimeoutMs, null);
+                        return true;
                     }
                 }
             }
@@ -264,19 +264,32 @@ public sealed class StudioWorkerJob : IDisposable
                 : 250;
             Thread.Sleep(interval);
         }
-        var remaining = OpenMembers();
-        try {
-            if (!TerminateJobObject(job, 1)) throw Error("Terminating owned Studio worker helpers");
-            clock.Restart();
-            while (true) {
-                bool alive = false;
-                foreach (IntPtr handle in remaining) if (Alive(handle)) alive = true;
-                if (!alive && ProcessIds().Length == 0) return deferredUpdate;
-                if (clock.ElapsedMilliseconds >= drainTimeoutMs)
-                    throw new TimeoutException("Studio worker job did not drain; retaining worker directory");
-                Thread.Sleep(20);
-            }
-        } finally { foreach (IntPtr handle in remaining) CloseHandle(handle); }
+    }
+    bool TerminateOwned(int drainTimeoutMs, HashSet<string> preserveInstallers) {
+        stopAttempted = true;
+        using (var guard = StudioCleanup.CredentialGuard.Enter(() => ProcessIds().Length == 0)) {
+            if (guard == null) return true;
+            var remaining = OpenMembers();
+            try {
+                if (preserveInstallers != null) {
+                    foreach (IntPtr handle in remaining)
+                        if (Alive(handle) && preserveInstallers.Contains(ImageName(handle, 1000))) {
+                            stopAttempted = false;
+                            return false;
+                        }
+                }
+                if (!TerminateJobObject(job, 1)) throw Error("Terminating owned Studio worker helpers");
+                var clock = Stopwatch.StartNew();
+                while (true) {
+                    bool alive = false;
+                    foreach (IntPtr handle in remaining) if (Alive(handle)) alive = true;
+                    if (!alive && ProcessIds().Length == 0) return true;
+                    if (clock.ElapsedMilliseconds >= drainTimeoutMs)
+                        throw new TimeoutException("Studio worker job did not drain; retaining worker directory");
+                    Thread.Sleep(20);
+                }
+            } finally { foreach (IntPtr handle in remaining) CloseHandle(handle); }
+        }
     }
     static void TryReport(string message) {
         try { Console.Error.WriteLine(message); Console.Error.Flush(); }
@@ -354,5 +367,15 @@ public sealed class StudioWorkerJob : IDisposable
             if (output != IntPtr.Zero && output != invalidHandle) CloseHandle(output);
         }
     }
-    public void Dispose() { if (job != IntPtr.Zero) { CloseHandle(job); job = IntPtr.Zero; } }
+    public void Dispose() {
+        if (job == IntPtr.Zero) return;
+        try {
+            // Broker failure before the stop (e.g. expired installer grace).
+            // Never retry a refused stop or kill from a borrowed launch handle.
+            if (ownsJob && !stopAttempted) TerminateOwned(30000, null);
+        } finally {
+            CloseHandle(job);
+            job = IntPtr.Zero;
+        }
+    }
 }

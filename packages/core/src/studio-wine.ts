@@ -343,13 +343,17 @@ export async function stopWineStudio(
   };
   const launcher = options.launcher ?? (process.env.ROBLOX_STUDIO_WINE_LAUNCHER || undefined);
   if (launcher === undefined) {
-    console.error('[studio] No Wine launcher is configured to take Studio\'s sign-in locks; stopping anyway.');
-    await stop();
-    return;
+    throw new Error("No Wine launcher is configured to take Studio's sign-in locks; refusing to stop.");
+  }
+  const prefix = wineEnvironmentOf(pid, procRoot);
+  if (prefix === undefined) {
+    if (!isTarget()) return;
+    throw new Error("Cannot verify Studio's Wine prefix for the sign-in locks; refusing to stop.");
   }
   await withWineCredentialLocks({
     launcher,
-    env: { ...process.env, ...wineEnvironmentOf(pid, procRoot) },
+    // A default prefix in Studio must not inherit another broker's overrides.
+    env: { ...process.env, WINEPREFIX: prefix.WINEPREFIX, WINESERVER: prefix.WINESERVER },
     // Taking the locks, Wine start-up included, leaves a quarter of the budget for the stop.
     waitMs: credentialLockWaitMs(timeoutMs),
     startAllowanceMs: Math.floor(timeoutMs / 4),
@@ -525,15 +529,15 @@ export async function spawnWineStudio(
         await delay(POLL_INTERVAL_MS);
       }
     } catch (error) {
-      controlState = 'aborted';
-      child.kill('SIGKILL');
+      // After SIGCONT a slow or unobservable launcher may already be Studio.
+      await abort();
       throw error;
     }
-    controlState = 'aborted';
     if (exitDetail !== undefined) {
+      controlState = 'aborted';
       throw new Error(`Wine Studio process ${pid} exited (${exitDetail}) before RobloxStudioBeta.exe started.${logTail()}`);
     }
-    child.kill('SIGKILL');
+    await abort();
     throw new Error(
       `Wine launcher did not exec RobloxStudioBeta.exe in gated process ${pid} within ${execTimeoutMs} ms; ` +
       'the process was killed. ROBLOX_STUDIO_WINE_LAUNCHER must exec Wine so Studio keeps the launcher PID; ' +

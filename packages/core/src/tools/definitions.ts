@@ -22,6 +22,30 @@ const OPERATION_ID_PROPERTY = {
   description: 'Unique recovery ID; reuse only for identical arguments.'
 } as const;
 
+const RUNTIME_EVAL_PROPERTIES = {
+  operation_id: OPERATION_ID_PROPERTY,
+  code: {
+    type: 'string',
+    description: 'Luau to run first; return a value to see it.'
+  },
+  wait_until: {
+    type: 'string',
+    description: 'Luau condition polled until truthy; must not yield.'
+  },
+  timeout_s: {
+    type: 'number',
+    exclusiveMinimum: 0,
+    maximum: MAX_OPERATION_WAIT_MS / 1000,
+    description: 'Total seconds; default 30, or 20 with wait_until.'
+  },
+  poll_ms: {
+    type: 'integer',
+    minimum: 50,
+    maximum: 10000,
+    description: 'Poll interval in ms; default 250.'
+  }
+} as const;
+
 /** Script classes a classFilter names exactly; "Script" excludes LocalScript and ModuleScript. */
 export const SCRIPT_CLASS_FILTERS = ['Script', 'LocalScript', 'ModuleScript'] as const;
 
@@ -433,31 +457,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: 'eval_server_runtime',
     category: 'write',
-    description: 'Use to run Luau in the live server VM with its require cache, or to wait until a server condition holds.',
+    description: 'Use to run Luau or wait in the live server VM with its require cache.',
     inputSchema: {
       type: 'object',
       properties: {
-        operation_id: OPERATION_ID_PROPERTY,
-        code: {
-          type: 'string',
-          description: 'Luau to run first; return a value to see it.'
-        },
-        wait_until: {
-          type: 'string',
-          description: 'Luau condition polled until truthy; must not yield.'
-        },
-        timeout_s: {
-          type: 'number',
-          exclusiveMinimum: 0,
-          maximum: 300,
-          description: 'Wait limit in seconds; default 20.'
-        },
-        poll_ms: {
-          type: 'integer',
-          minimum: 50,
-          maximum: 10000,
-          description: 'Poll interval in ms; default 250.'
-        },
+        ...RUNTIME_EVAL_PROPERTIES,
         instance_id: {
           type: 'string',
           description: 'Studio process ID when ambiguous.'
@@ -468,31 +472,11 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: 'eval_client_runtime',
     category: 'write',
-    description: 'Use to run Luau in a live client VM with its require cache, or to wait until a client condition holds.',
+    description: 'Use to run Luau or wait in a live client VM with its require cache.',
     inputSchema: {
       type: 'object',
       properties: {
-        operation_id: OPERATION_ID_PROPERTY,
-        code: {
-          type: 'string',
-          description: 'Luau to run first; return a value to see it.'
-        },
-        wait_until: {
-          type: 'string',
-          description: 'Luau condition polled until truthy; must not yield.'
-        },
-        timeout_s: {
-          type: 'number',
-          exclusiveMinimum: 0,
-          maximum: 300,
-          description: 'Wait limit in seconds; default 20.'
-        },
-        poll_ms: {
-          type: 'integer',
-          minimum: 50,
-          maximum: 10000,
-          description: 'Poll interval in ms; default 250.'
-        },
+        ...RUNTIME_EVAL_PROPERTIES,
         target: {
           type: 'string',
           description: 'Client peer; defaults to the client named by instance_id, else client-1.'

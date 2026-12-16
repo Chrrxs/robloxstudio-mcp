@@ -276,6 +276,33 @@ await assert.rejects(runTestProfilePayload({
   async execute() { assert.fail('blocked run must not execute any child'); },
 }), /previous run blocked/);
 
+// Cancellation must deliver EOF and allow the supervisor to finish, not kill it.
+{
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'rsmcp-cancel-'));
+  try {
+    for (const [signal, status] of [['SIGTERM', 143], ['SIGINT', 130]]) {
+      const receipt = path.join(directory, signal);
+      const finished = runTestProfileCommand(process.execPath, ['-e',
+        `process.stdin.on('end', () => require('node:fs').writeFileSync(process.argv[1], 'cleaned')).resume()`, receipt,
+      ], { watchParent: true });
+      process.emit(signal);
+      assert.equal(await finished, status);
+      assert.equal(readFileSync(receipt, 'utf8'), 'cleaned');
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+}
+
+if (process.platform === 'win32' || process.env.WSL_DISTRO_NAME) {
+  const fixture = fileURLToPath(new URL('./studio-credential-jobs.ps1', import.meta.url));
+  const result = spawnSync('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+    process.platform === 'win32' ? fixture : execFileSync('wslpath', ['-w', fixture], { encoding: 'utf8' }).trim(),
+  ], { encoding: 'utf8', env: windowsPowerShellEnvironment(process.env), timeout: 60_000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.stdout.match(/guard passed:/gu)?.length, 6, result.stdout);
+}
+
 // Run only the bootstrap against a temporary fixture checkout: no credentials,
 // account mutations, Studio, enrollment markers, or host settings are touched.
 if (process.platform === 'win32') {

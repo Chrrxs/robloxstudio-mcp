@@ -1,4 +1,6 @@
 import * as childProcess from 'child_process';
+import { randomUUID } from 'crypto';
+import { STUDIO_CREDENTIAL_LOCKS } from '../studio-credential-lock.js';
 import { existsSync, mkdtempSync, rmSync } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -196,7 +198,10 @@ describe('native Studio process enumeration', () => {
   }));
 
   nativeTest('stops only exact process identities in one call', withPowerShellDiagnostics(async () => {
-    const run = (script: string) => actualExecFileAsync(powershellExecutable, ['-NoProfile', '-Command', script], { encoding: 'utf8', timeout: 30000 });
+    const run = (script: string) => actualExecFileAsync(powershellExecutable, [
+      '-NoProfile', '-Command',
+      STUDIO_CREDENTIAL_LOCKS.reduce((text, lock) => text.replaceAll(lock, `test-${randomUUID()}`), script),
+    ], { encoding: 'utf8', timeout: 30000 });
     const started = JSON.parse((await run([
       "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','120','127.0.0.1' -WindowStyle Hidden -PassThru",
       'ConvertTo-Json @{ pid = $p.Id; started = [string]$p.StartTime.ToUniversalTime().ToFileTimeUtc() } -Compress',

@@ -181,9 +181,8 @@ Roblox rotates Studio's stored sign-in during automatic sign-in, and Studio
 persists the replacement. Ending Studio between the two leaves an invalidated
 credential, and the next launch comes up signed out. We observed this: a Studio
 was ended about 0.5 s after `login (automatic) [start]`, and the next launch
-logged `login [end][failure]`. Every path that hard-kills Studio therefore first
-waits, with a time limit, until that Studio is not signing in, plus a short
-persistence period. It reads only event names and timestamps from Studio's log.
+logged `login [end][failure]`. The following startup waits allow time for
+sign-in and persistence. They read only event names and timestamps from Studio's log.
 
 - **MCP `manage_instance` close**: waits up to 15 s. The wait does not use up the
   close timeout.
@@ -191,9 +190,18 @@ persistence period. It reads only event names and timestamps from Studio's log.
 - **Repair and pre-run update**: wait up to 2 minutes for the Studio the
   installer opens.
 
-Studios that already finished signing in, or never sign in (for example
-play-test children), cost only a log scan. Aborting a suspended launch that
-never ran does not wait.
+A startup log alone cannot protect an already running Studio: **any Studio,
+including a playtest child, can refresh later**. Windows closes, resumed launch
+aborts, worker drains and outer profile cleanup take both Studio refresh mutexes
+in order before terminating anything, and wait for exit before releasing them.
+A suspended launch that never ran needs no locks.
+
+If a lock is unavailable or the wait expires (up to 30 seconds), the stop
+fails instead of forcing termination. Job handles no longer implicitly kill a
+live tree on close. A failed cleanup or an abruptly killed supervisor may
+therefore leave processes running. Let the refresh finish and close only the
+affected test instances before retrying. `npm run test:runner` exercises this
+on Windows and WSL with stand-ins and private mutex names, without Studio.
 
 If the sign-in is lost anyway, `npm run studio:test-diagnose` shows
 `login [end][failure]` under `signInEvents`, plus the timestamps and log
@@ -450,7 +458,8 @@ node scripts/studio-lifecycle.mjs wait-connected --variant main --version <expec
   the directory. An unconfirmed drain leaves the directory intact and fails.
   This never performs account-wide process-name kills.
 - The outer harness also allows owned installers to finish after an ordinary
-  harness exit. Explicit cancellation still closes containment immediately.
+  harness exit. Explicit cancellation skips installer grace but still waits
+  for any credential refresh before terminating the owned job.
 - To exercise worker cleanup without Studio, run
   `npm run test:studio-worker-native` from native Windows Node/npm. It builds
   the core and runs controlled Node fixtures for orphaned helpers, installer

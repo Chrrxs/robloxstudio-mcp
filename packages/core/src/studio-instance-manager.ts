@@ -127,7 +127,7 @@ export interface PlaytestProcessCloseResult {
 const BASEPLATE_TEMP_DIR = path.join(os.tmpdir(), 'robloxstudio-mcp-baseplates');
 const BASEPLATE_TEMP_NAME = /^Baseplate-\d+-\d+\.rbxl$/;
 const BASEPLATE_TEMPLATE_NAME = 'Baseplate.rbxl';
-// The broker waits 10 s for an aborted launcher before stopping Studio itself.
+// Leave time for the launcher to finish a guarded abort within the broker's 10 s budget.
 const LAUNCH_ABORT_LOCK_WAIT_MS = 5000;
 
 export interface ConnectedStudioInstance {
@@ -156,7 +156,9 @@ type StudioLaunchControl = {
   abort: () => unknown | Promise<unknown>;
 };
 
-const retainedLaunchControls = new Map<string, StudioLaunchControl>();
+// null keeps the orphan/idle guard during the final registry write, without
+// offering the already released handle to a concurrent close.
+const retainedLaunchControls = new Map<string, StudioLaunchControl | null>();
 
 export interface StudioProcessAdapter {
   observeStudioProcesses?: () => StudioProcessSnapshot | Promise<StudioProcessSnapshot>;
@@ -529,6 +531,7 @@ public sealed class McpSuspendedStudio : IDisposable
     private const uint CREATE_BREAKAWAY_FROM_JOB = 0x01000000;
     private const uint RESUME_FAILED = 0xFFFFFFFF;
     private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+    private const int JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1;
     private const int JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9;
     private const uint WAIT_OBJECT_0 = 0x00000000;
     private const uint WAIT_TIMEOUT = 0x00000102;
@@ -571,6 +574,13 @@ public sealed class McpSuspendedStudio : IDisposable
     {
         public uint Low;
         public uint High;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BasicAccountingInformation
+    {
+        public long TotalUserTime, TotalKernelTime, ThisPeriodTotalUserTime, ThisPeriodTotalKernelTime;
+        public uint TotalPageFaultCount, TotalProcesses, ActiveProcesses, TotalTerminatedProcesses;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -635,6 +645,12 @@ public sealed class McpSuspendedStudio : IDisposable
     private static extern bool QueryInformationJobObject(IntPtr job, int informationClass, IntPtr information, uint informationLength, out uint returned);
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool QueryInformationJobObject(IntPtr job, int informationClass, out BasicAccountingInformation information, uint informationLength, out uint returned);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetInformationJobObject(
         IntPtr job,
         int informationClass,
@@ -668,6 +684,7 @@ public sealed class McpSuspendedStudio : IDisposable
     private IntPtr thread;
 
     private IntPtr job;
+    public bool Suspended { get { return thread != IntPtr.Zero; } }
     public uint ProcessId { get; private set; }
     public ulong StartedAtFileTime { get; private set; }
 
@@ -712,6 +729,11 @@ public sealed class McpSuspendedStudio : IDisposable
             if (error != 5)
                 throw new Win32Exception(error, "TerminateProcess failed");
         }
+        WaitForExit(processHandle);
+    }
+
+    private static void WaitForExit(IntPtr processHandle)
+    {
         uint wait = WaitForSingleObject(processHandle, 15000);
         if (wait == WAIT_TIMEOUT)
             throw new TimeoutException("Timed out waiting for the terminated Studio process");
@@ -751,8 +773,9 @@ public sealed class McpSuspendedStudio : IDisposable
                 if (!QueryInformationJobObject(handle, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, buffer, (uint)length, out returned))
                     throw TestWorkerError("Query test worker job limits failed");
                 var information = (ExtendedLimitInformation)Marshal.PtrToStructure(buffer, typeof(ExtendedLimitInformation));
-                if (returned != length || information.BasicLimitInformation.LimitFlags != JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
-                    throw new InvalidOperationException("Test worker job must retain kill-on-close without breakaway");
+                // Even a failed drain must be able to close this handle safely.
+                if (returned != length || information.BasicLimitInformation.LimitFlags != 0)
+                    throw new InvalidOperationException("Test worker job must not allow breakaway or implicit termination");
             }
             finally { Marshal.FreeHGlobal(buffer); }
             return handle;
@@ -820,6 +843,10 @@ public sealed class McpSuspendedStudio : IDisposable
     {
         if (thread == IntPtr.Zero)
             throw new InvalidOperationException("Studio launch was already resumed or disposed");
+        // Kill-on-close is safe only at the suspended gate. Disarm BEFORE
+        // Studio can refresh, even if the broker loses the resume ack or
+        // PowerShell dies before it can acquire the credential locks.
+        ConfigureKillOnClose(job, false);
         if (ResumeThread(thread) == RESUME_FAILED)
             throw new Win32Exception(Marshal.GetLastWin32Error(), "ResumeThread failed");
         CloseHandle(thread);
@@ -832,15 +859,36 @@ public sealed class McpSuspendedStudio : IDisposable
             throw new InvalidOperationException("Studio launch cannot be released before it is resumed");
         if (job == IntPtr.Zero)
             throw new InvalidOperationException("Studio launch was already released or disposed");
-        ConfigureKillOnClose(job, false);
         CloseHandle(job);
         job = IntPtr.Zero;
     }
 
     public void Abort()
     {
-        if (process != IntPtr.Zero)
+        if (Suspended)
+        {
             TerminateAndWait(process);
+            return;
+        }
+
+        // A resumed abort owns the credential locks. Drain the private job
+        // here, including any children, never implicitly from Dispose().
+        if (!TerminateJobObject(job, 1))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "TerminateJobObject failed");
+        WaitForExit(process);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        uint size = (uint)Marshal.SizeOf(typeof(BasicAccountingInformation));
+        for (;;)
+        {
+            BasicAccountingInformation info;
+            uint returned;
+            if (!QueryInformationJobObject(job, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION, out info, size, out returned))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Querying Studio launch job failed");
+            if (info.ActiveProcesses == 0) return;
+            if (clock.ElapsedMilliseconds >= 15000)
+                throw new TimeoutException("Timed out waiting for Studio launch children to exit");
+            System.Threading.Thread.Sleep(25);
+        }
     }
 
     public void Dispose()
@@ -866,23 +914,27 @@ public sealed class McpSuspendedStudio : IDisposable
     // A resumed Studio may be signing in, so aborting it holds Studio's credential locks.
     powershellCredentialGuardFunction(),
     `$launch = [McpSuspendedStudio]::Start(${powershellStringLiteral(windowsExe)}, ${powershellStringLiteral(commandLine)}, ${windowsWorkingDirectory === undefined ? '$null' : powershellStringLiteral(windowsWorkingDirectory)}, ${testWorkerJobName === undefined ? '$null' : powershellStringLiteral(testWorkerJobName)})`,
+    '$released = $false',
     'try {',
     '[Console]::Out.WriteLine((ConvertTo-Json @{ pid = $launch.ProcessId; started = [string]$launch.StartedAtFileTime } -Compress)); [Console]::Out.Flush()',
-    '$accepted = $false',
-    '$resumed = $false',
     '$command = [Console]::In.ReadLine()',
     'if ($command -eq "MCP_STUDIO_LAUNCH_ACCEPT") {',
     '$launch.Resume()',
-    '$resumed = $true',
     '[Console]::Out.WriteLine("MCP_STUDIO_LAUNCH_RESUMED"); [Console]::Out.Flush()',
     '$command = [Console]::In.ReadLine()',
-    'if ($command -eq "MCP_STUDIO_LAUNCH_COMPLETE") { $launch.Release(); $accepted = $true }',
-    `elseif ($command -eq "MCP_STUDIO_LAUNCH_ABORT") { ${powershellCredentialGuardCall('$launch.Abort()', { waitMs: LAUNCH_ABORT_LOCK_WAIT_MS, stopAnyway: true })}; $accepted = $true }`,
-    'else { throw "Resumed Studio launch was not completed or aborted." }',
-    '} elseif ($command -eq "MCP_STUDIO_LAUNCH_ABORT") { $launch.Abort(); $accepted = $true }',
-    'else { throw "Studio launch identity was not accepted." }',
+    'if ($command -eq "MCP_STUDIO_LAUNCH_COMPLETE") { $launch.Release(); $released = $true }',
+    'elseif ($command -ne "MCP_STUDIO_LAUNCH_ABORT") { throw "Resumed Studio launch was not completed or aborted." }',
+    '} elseif ($command -ne "MCP_STUDIO_LAUNCH_ABORT") { throw "Studio launch identity was not accepted." }',
     '} finally {',
-    `try { if (-not $accepted) { if ($resumed) { ${powershellCredentialGuardCall('$launch.Abort()', { waitMs: LAUNCH_ABORT_LOCK_WAIT_MS, stopAnyway: true })} } else { $launch.Abort() } } } finally { $launch.Dispose() }`,
+    // Explicit abort, EOF and exceptions share one attempt. Never retry a
+    // refused guard from a second, unguarded disposal path.
+    'try {',
+    'if (-not $released) {',
+    'if ($launch.Suspended) { $launch.Abort() } else {',
+    powershellCredentialGuardCall('$launch.Abort()', { waitMs: LAUNCH_ABORT_LOCK_WAIT_MS, stopAnyway: false }),
+    '}',
+    '}',
+    '} finally { $launch.Dispose() }',
     '}',
   ].join('\n');
 }
@@ -890,7 +942,7 @@ public sealed class McpSuspendedStudio : IDisposable
 /**
  * Ends one exact Studio process (PID plus creation FILETIME) and waits for it
  * to exit, holding Studio's credential locks throughout (studio-credential-lock.ts).
- * The caller asked for this stop, so it proceeds past a Studio stuck holding them.
+ * If either lock cannot be taken, leave Studio running for a later retry.
  */
 export function buildWindowsStudioStopScript(
   processId: number,
@@ -905,15 +957,18 @@ export function buildWindowsStudioStopScript(
     '$studio = $null',
     'try { $studio = [System.Diagnostics.Process]::GetProcessById($processId) } catch [System.ArgumentException] { return }',
     'try {',
+    // Pin the process object across the identity check, Kill and WaitForExit.
+    '$null = $studio.Handle',
     '$actualStartedAt = $studio.StartTime.ToUniversalTime().ToFileTimeUtc()',
     'if ($actualStartedAt -ne $expectedStartedAt) { return }',
+    'if ($studio.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw "Cannot guard Studio in another Windows session." }',
     'if (-not $studio.HasExited) {',
     'try { $studio.Kill() } catch { if (-not $studio.HasExited) { throw } }',
     '$studio.WaitForExit()',
     '}',
     '} finally { if ($null -ne $studio) { $studio.Dispose() } }',
   ].join('\n');
-  return withPowershellCredentialGuard(stop, { waitMs: lockWaitMs, stopAnyway: true });
+  return withPowershellCredentialGuard(stop, { waitMs: lockWaitMs, stopAnyway: false });
 }
 
 /** Ends each exact process (PID plus creation FILETIME) in one PowerShell call, holding Studio's credential locks. */
@@ -931,7 +986,7 @@ export function buildWindowsStudioStopManyScript(
     // One process that cannot be ended must not keep the others running.
     ...targets.map(({ pid, startedAt }) =>
       `try { $stopped += @(Stop-ExactStudio ${pid} ${startedAt}) } catch { $failures += "${pid}: $($_.Exception.Message)" }`),
-    'foreach ($studio in $stopped) { if ($null -ne $studio) { try { $studio.WaitForExit() } finally { $studio.Dispose() } } }',
+    'foreach ($studio in $stopped) { if ($null -ne $studio) { try { $studio.WaitForExit() } catch { $failures += $_.Exception.Message } finally { $studio.Dispose() } } }',
     'if ($failures.Count -gt 0) { throw ($failures -join "; ") }',
   ].join('\n');
   return [
@@ -939,12 +994,14 @@ export function buildWindowsStudioStopManyScript(
     '$studio = $null',
     'try { $studio = [System.Diagnostics.Process]::GetProcessById($processId) } catch [System.ArgumentException] { return $null }',
     'try {',
+    '$null = $studio.Handle',
     'if ($studio.StartTime.ToUniversalTime().ToFileTimeUtc() -ne $expectedStartedAt) { $studio.Dispose(); return $null }',
+    'if ($studio.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw "Cannot guard Studio in another Windows session." }',
     'if (-not $studio.HasExited) { try { $studio.Kill() } catch { if (-not $studio.HasExited) { $studio.Dispose(); throw } } }',
     'return $studio',
     '} catch { $studio.Dispose(); throw }',
     '}',
-    withPowershellCredentialGuard(stop, { waitMs: lockWaitMs, stopAnyway: true }),
+    withPowershellCredentialGuard(stop, { waitMs: lockWaitMs, stopAnyway: false }),
   ].join('\n');
 }
 
@@ -960,11 +1017,16 @@ async function settleWindowsStudioSignIn(startedAt: string): Promise<void> {
   const logsRoot = await studioLogsRoot;
   if (!logsRoot) return;
   const result = await waitForStudioSignInToSettle({ logsRoot, processStartedAtMs: fileTimeToUnixMs(startedAt) });
-  if (result === 'timeout') console.error('[studio] Studio was still signing in after 15 s; closing it anyway.');
+  if (result === 'timeout') console.error('[studio] Studio was still signing in after 15 s; closing requires the credential locks.');
 }
 
 async function stopWindowsStudio(processId: number, startedAt: string, timeoutMs = 15000): Promise<void> {
-  await powershellAsync(buildWindowsStudioStopScript(processId, startedAt, credentialLockWaitMs(timeoutMs)), timeoutMs);
+  // Bound the caller's wait, not the lifetime of a helper that may already
+  // hold the locks and be waiting for a terminated process to finish exiting.
+  await beforeCloseDeadline(
+    () => powershellAsync(buildWindowsStudioStopScript(processId, startedAt, credentialLockWaitMs(timeoutMs)), 0),
+    Date.now() + timeoutMs, processId,
+  );
 }
 
 async function spawnWindowsStudio(
@@ -1007,6 +1069,8 @@ async function spawnWindowsStudio(
       | "releasing"
       | "released"
       | "aborting" = "pending";
+    let acceptanceSent = false;
+    let guardRefused = false;
     let resumeSettled = false;
     let completeResume!: (error?: Error) => void;
     const resumeAcknowledgment = new Promise<Error | undefined>((complete) => {
@@ -1021,6 +1085,21 @@ async function spawnWindowsStudio(
     const launcherCompletion = new Promise<Error | undefined>((complete) => {
       completeLauncher = complete;
     });
+    const timeoutLauncher = (error: Error): void => {
+      if (!acceptanceSent) {
+        // No ACCEPT was sent: only the suspended gate can be armed.
+        launcher.kill("SIGKILL");
+      } else {
+        // The resume acknowledgment may have been lost. Deliver EOF, but
+        // never kill a helper that may be holding locks through Studio exit.
+        launcher.stdin.destroy();
+        launcher.stdout.destroy();
+        launcher.stderr.destroy();
+        launcher.unref();
+      }
+      signalResume(error);
+      completeLauncher(error);
+    };
     const waitForLauncherCompletion = (
       timeoutMessage: string,
     ): Promise<Error | undefined> =>
@@ -1030,9 +1109,7 @@ async function spawnWindowsStudio(
           if (settled) return;
           settled = true;
           const error = new Error(timeoutMessage);
-          launcher.kill("SIGKILL");
-          signalResume(error);
-          completeLauncher(error);
+          timeoutLauncher(error);
           complete(error);
         }, 10000);
         void launcherCompletion.then((error: Error | undefined) => {
@@ -1048,9 +1125,7 @@ async function spawnWindowsStudio(
           const error = new Error(
             "Timed out resuming the suspended Studio process.",
           );
-          launcher.kill("SIGKILL");
-          signalResume(error);
-          completeLauncher(error);
+          timeoutLauncher(error);
         }, 10000);
         void resumeAcknowledgment.then((error) => {
           clearTimeout(forceTimeout);
@@ -1058,7 +1133,7 @@ async function spawnWindowsStudio(
         });
       });
     const throwWithExactCleanup = async (error: Error): Promise<never> => {
-      if (!identity) throw error;
+      if (!identity || guardRefused) throw error;
       try {
         await stopWindowsStudio(identity.pid, identity.startedAt);
       } catch (cleanupError) {
@@ -1079,6 +1154,7 @@ async function spawnWindowsStudio(
           `Studio launch cannot be authorized from ${controlState}.`,
         );
       controlState = "accepting";
+      acceptanceSent = true;
       launcher.stdin.write("MCP_STUDIO_LAUNCH_ACCEPT\n");
       const error = await waitForResumeAcknowledgment();
       if (error) await throwWithExactCleanup(error);
@@ -1102,11 +1178,17 @@ async function spawnWindowsStudio(
       if (controlState === "released") return;
       if (controlState !== "aborting") {
         controlState = "aborting";
-        launcher.stdin.end("MCP_STUDIO_LAUNCH_ABORT\n");
+        if (launcher.stdin.writable) launcher.stdin.end("MCP_STUDIO_LAUNCH_ABORT\n");
       }
       const error = await waitForLauncherCompletion(
         "Timed out aborting the owned Studio process.",
       );
+      if (error && guardRefused) {
+        // Fail this request. A later explicit retry can use the retained
+        // PID + creation time even though the helper has exited.
+        guardRefused = false;
+        throw error;
+      }
       if (error && identity) {
         await stopWindowsStudio(identity.pid, identity.startedAt);
       } else if (error) {
@@ -1218,8 +1300,9 @@ async function spawnWindowsStudio(
           completeLauncher();
           return;
         }
+        guardRefused = code === 4;
         let cleanupError: unknown;
-        if (identity) {
+        if (identity && !guardRefused) {
           try {
             await stopWindowsStudio(identity.pid, identity.startedAt);
           } catch (error) {
@@ -1872,8 +1955,12 @@ export class StudioInstanceManager {
       this.clearLaunchCompletionTimer(record);
       await control.release();
       record.processAuthorizationState = "released";
-      this.launchControls.delete(launchId);
-      await this.persist(record);
+      this.launchControls.set(launchId, null);
+      try {
+        await this.persist(record);
+      } finally {
+        this.launchControls.delete(launchId);
+      }
       return record;
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
@@ -2457,7 +2544,10 @@ export class StudioInstanceManager {
     } else if (process.platform === 'win32' || isWsl()) {
       try {
         const remaining = Math.max(1, deadline - Date.now());
-        await powershellAsync(buildWindowsStudioStopManyScript(processes, credentialLockWaitMs(remaining)), remaining);
+        await beforeCloseDeadline(
+          () => powershellAsync(buildWindowsStudioStopManyScript(processes, credentialLockWaitMs(remaining)), 0),
+          deadline, processes[0].pid,
+        );
       } catch (error) {
         stopErrors.push(error instanceof Error ? error.message : String(error));
       }
@@ -2793,9 +2883,13 @@ export class StudioInstanceManager {
     await this.reapOrphanedWineLaunchGates(sweepOptions.currentBootId);
     await this.registry.sweep(sweepOptions);
     const persisted = await this.registry.listOpenUnchecked();
-    for (const registryRecord of persisted) {
-      if (!this.isOrphanedUnreleasedLaunch(registryRecord, sweepOptions.currentBootId)) continue;
-      const record = this.fromRegistryRecord(registryRecord);
+    for (const candidate of persisted) {
+      if (!this.isOrphanedUnreleasedLaunch(candidate, sweepOptions.currentBootId)) continue;
+      // The owner may have completed and dropped its handle (or exited)
+      // since listOpenUnchecked took this snapshot. Check before stopping it.
+      const current = await this.registry.findAnyByRecordId(candidate.recordId);
+      if (!current || current.closedAt !== undefined || !this.isOrphanedUnreleasedLaunch(current, sweepOptions.currentBootId)) continue;
+      const record = this.fromRegistryRecord(current);
       if (this.observeRecord(record, snapshot).status !== "running") continue;
       const processId = record.nativeProcessId ?? record.spawnPid;
       if (!processId || !record.nativeProcessStartedAt) {
@@ -3122,7 +3216,8 @@ export class StudioInstanceManager {
   }
 
   private async persist(record: ManagedStudioInstance): Promise<void> {
-    await this.registry.upsert(this.toRegistryRecord(record));
+    const stored = await this.registry.upsert(this.toRegistryRecord(record));
+    if (stored.processAuthorizationState === 'released') record.processAuthorizationState = 'released';
   }
 
   private toRegistryRecord(record: ManagedStudioInstance): ManagedInstanceRegistryRecord {

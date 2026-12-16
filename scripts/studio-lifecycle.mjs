@@ -153,9 +153,10 @@ export function windowsPowerShellEnvironment(inherited = process.env) {
   ));
 }
 
-function powershell(script) {
+function powershell(script, timeout = 30000) {
   const exe = process.platform === 'win32' ? 'powershell.exe' : 'powershell.exe';
   return run(exe, ['-NoProfile', '-Command', script], {
+    timeout,
     cwd: isWsl() && existsSync('/mnt/c/Windows') ? '/mnt/c/Windows' : process.cwd(),
     env: windowsPowerShellEnvironment(),
   });
@@ -478,12 +479,13 @@ export async function createIsolatedStudioDirectory({ prefix = 'worker', env = p
   };
 }
 
-// The drain terminates leftover Studios. Never end one mid sign-in (see
-// studio-sign-in.mjs); sessions that settled earlier cost only a log scan.
+// Give startup sign-ins time to settle before requesting a stop. Missing logs,
+// timeouts and even a successful sign-in say nothing about subsequent refreshes;
+// the stop itself must always take the credential locks.
 export async function settleStudioSignIns(logsRoot, since, wait = waitForStudioSignIn) {
   try {
     const outcome = await wait({ logsRoot, since, appearMs: 0, timeoutMs: 60_000 });
-    if (outcome === 'timeout') process.stderr.write('A worker Studio was still signing in after 60 s; cleaning up anyway.\n');
+    if (outcome === 'timeout') process.stderr.write('A worker Studio was still signing in after 60 s; cleanup requires the credential locks.\n');
     return outcome;
   } catch (error) {
     process.stderr.write(`Could not check worker Studio sign-in before cleanup: ${error?.message ?? error}\n`);
@@ -583,35 +585,70 @@ export function listStudioProcesses({ strict = false, currentUserOnly = false } 
   }
 }
 
-export async function closeStudioProcess({
-  processId,
-  startedAtFileTime,
-  timeoutMs = 30000,
-  settleSignIn = settleStudioSignIns,
-}) {
+function assertStudioProcessIdentity(processId, startedAtFileTime) {
   if (!Number.isSafeInteger(processId) || processId < 1) {
     throw new Error('Studio processId must be a positive integer.');
   }
   if (!/^[1-9]\d*$/u.test(String(startedAtFileTime))) {
     throw new Error('Studio startedAtFileTime must be a positive FILETIME string.');
   }
+}
+
+// Both forms pin the process handle before checking identity. Studio's named
+// mutexes are session-local, so they cannot protect a different desktop session.
+export function buildWindowsStudioCloseScript(target, timeoutMs, { credentialLockWaitMs, withPowershellCredentialGuard }) {
+  const all = target === 'all';
+  if (!all) assertStudioProcessIdentity(target.processId, target.startedAtFileTime);
+  const stop = [
+    '$session = [System.Diagnostics.Process]::GetCurrentProcess().SessionId',
+    ...(all ? [
+      `$targets = [System.Diagnostics.Process]::GetProcessesByName('${STUDIO_PROCESS}')`,
+    ] : [
+      `try { $targets = @([System.Diagnostics.Process]::GetProcessById(${target.processId})) } catch [System.ArgumentException] { "NOT_FOUND"; return }`,
+    ]),
+    'foreach ($studio in $targets) {',
+    'try {',
+    'if ($studio.HasExited) { continue }',
+    '$null = $studio.Handle',
+    'if ($studio.SessionId -ne $session) { throw "Cannot guard Studio in a different Windows session." }',
+    ...(!all ? [
+      `if ($studio.StartTime.ToUniversalTime().ToFileTimeUtc() -ne [long]${target.startedAtFileTime}) { "IDENTITY_MISMATCH"; return }`,
+    ] : []),
+    `if ($studio.ProcessName -ne '${STUDIO_PROCESS}') { throw "Not a Studio process." }`,
+    'try { $studio.Kill() } catch { if (-not $studio.HasExited) { throw } }',
+    '$studio.WaitForExit()',
+    '"STOPPED"',
+    '} finally { $studio.Dispose() }',
+    '}',
+  ].join('\n');
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    withPowershellCredentialGuard(stop, { waitMs: credentialLockWaitMs(timeoutMs), stopAnyway: false }),
+  ].join('\n');
+}
+
+async function closeWindowsStudio(target, timeoutMs) {
+  // Importing lifecycle helpers before building core is fine; stopping without
+  // the guard is not. Its lock wait is bounded, but never kill the lock holder
+  // on the normal PowerShell watchdog while it is waiting for process exit.
+  const guard = await import('../packages/core/dist/studio-credential-lock.js');
+  return powershell(buildWindowsStudioCloseScript(target, timeoutMs, guard), 0);
+}
+
+export async function closeStudioProcess({
+  processId,
+  startedAtFileTime,
+  timeoutMs = 30000,
+  settleSignIn = settleStudioSignIns,
+}) {
+  assertStudioProcessIdentity(processId, startedAtFileTime);
   // This is a hard kill: let an automatic sign-in finish first.
   const localAppData = windowsLocalAppData();
   if (localAppData) {
     const startedAtMs = Number((BigInt(startedAtFileTime) - 116444736000000000n) / 10000n);
     await settleSignIn(path.join(toWslPath(localAppData), 'Roblox', 'logs'), startedAtMs - 2000);
   }
-  const expected = `[long]${startedAtFileTime}`;
-  const result = powershell([
-    `$studio = Get-Process -Id ${processId} -ErrorAction SilentlyContinue`,
-    'if ($null -eq $studio) { "NOT_FOUND"; return }',
-    `$expected = ${expected}`,
-    '$actual = $studio.StartTime.ToUniversalTime().ToFileTimeUtc()',
-    'if ($actual -ne $expected) { "IDENTITY_MISMATCH"; return }',
-    '$studio.Kill()',
-    '$studio.WaitForExit()',
-    '"STOPPED"',
-  ].join('; '));
+  const result = await closeWindowsStudio({ processId, startedAtFileTime }, timeoutMs);
   if (result.includes('IDENTITY_MISMATCH')) {
     throw new Error(`Studio process ${processId} no longer has the expected creation identity.`);
   }
@@ -638,16 +675,12 @@ export async function closeAllStudio({ requireEnv = true, timeoutMs = 30000 } = 
       // No matching process.
     }
   } else {
-    try {
-      powershell(`Get-Process ${STUDIO_PROCESS} -ErrorAction SilentlyContinue | Stop-Process -Force`);
-    } catch {
-      // No matching process.
-    }
+    await closeWindowsStudio('all', timeoutMs);
   }
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (listStudioProcesses().length === 0) return;
+    if (listStudioProcesses({ strict: process.platform !== 'darwin' }).length === 0) return;
     await delay(500);
   }
   throw new Error(`Studio processes still running: ${JSON.stringify(listStudioProcesses())}`);

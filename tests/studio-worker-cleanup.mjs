@@ -7,9 +7,30 @@ import { mock } from 'node:test';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createStudioWorkerCleanup, settleStudioSignIns } from '../scripts/studio-lifecycle.mjs';
+import { buildWindowsStudioCloseScript, createStudioWorkerCleanup, settleStudioSignIns } from '../scripts/studio-lifecycle.mjs';
 import { requireStudioWorkerCapability, createAutoInstallCleanupError } from './auto-install-plugin-e2e.mjs';
 import { createStudioWorkerJob } from '../scripts/studio-worker-job.mjs';
+
+// Capture the body handed to core without needing a dist build or PowerShell.
+// A timeout or guard failure must never yield a second, unguarded stop.
+for (const target of ['all', { processId: 731, startedAtFileTime: '133891231234567891' }]) {
+  const guard = {
+    credentialLockWaitMs(timeoutMs) { assert.equal(timeoutMs, 12345); return 4321; },
+    withPowershellCredentialGuard(stop, options) {
+      assert.deepEqual(options, { waitMs: 4321, stopAnyway: false });
+      assert.match(stop, /\$studio\.Handle.*\$studio\.SessionId -ne .*throw.*\$studio\.Kill\(\).*\$studio\.WaitForExit\(\).*\$studio\.Dispose\(\)/s);
+      if (target === 'all') {
+        assert.match(stop, /GetProcessesByName\('RobloxStudioBeta'\).*foreach \(\$studio in \$targets\)/s);
+      } else {
+        assert.match(stop, /GetProcessById\(731\).*\$studio\.Handle.*ToFileTimeUtc\(\) -ne \[long\]133891231234567891.*IDENTITY_MISMATCH.*return.*\$studio\.Kill\(\)/s);
+      }
+      return 'GUARDED';
+    },
+  };
+  assert.equal(buildWindowsStudioCloseScript(target, 12345, guard), "$ErrorActionPreference = 'Stop'\nGUARDED");
+  guard.withPowershellCredentialGuard = () => { throw new Error('guard unavailable'); };
+  assert.throws(() => buildWindowsStudioCloseScript(target, 12345, guard), /guard unavailable/);
+}
 
 // A rejected native drain must close its broker, not leave the broker waiting
 // for stdin or permit a later cleanup call to start another ten-minute grace.
@@ -57,7 +78,7 @@ for (const scenario of [
     });
     const result = job.drain();
     assert.equal(job.drain(), result, 'concurrent cleanup must share the same drain');
-    if (scenario.requestTimeout) mock.timers.tick(645000);
+    if (scenario.requestTimeout) mock.timers.tick(675000);
     if (scenario.error) {
       let failure;
       await assert.rejects(result, error => {

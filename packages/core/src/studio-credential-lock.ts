@@ -23,7 +23,7 @@ export const STUDIO_CREDENTIAL_LOCKS = [
   'www.roblox.com-oauth2RefreshToken-Studio',
 ] as const;
 
-/** A refresh takes well under a second; a lock held longer belongs to a stuck Studio. */
+/** Bound how long a caller waits; a timeout is not proof that a refresh has finished. */
 export const MAX_CREDENTIAL_LOCK_WAIT_MS = 30_000;
 
 /** The Windows helper that takes the locks inside a Wine prefix, built from native/studio-credential-lock.c. */
@@ -54,24 +54,28 @@ function checkedLocks(locks: readonly string[]): readonly string[] {
  * PowerShell defining `Invoke-StudioCredentialGuard`: takes each lock in order,
  * runs `-Stop` while holding them, and releases them afterwards, also when
  * `-Stop` exits the script. A lock abandoned by a terminated holder counts as
- * taken. Past the wait, `-StopAnyway` decides whether `-Stop` still runs; a
- * refused stop exits with code 4. `-Stop` must wait for what it stops to exit.
+ * taken. A timeout or acquisition error refuses the stop with code 4.
+ * `-Stop` must wait for what it stops to exit.
  */
 export function powershellCredentialGuardFunction(): string {
   return [
-    'function Invoke-StudioCredentialGuard([string[]]$Locks, [int]$WaitMilliseconds, [bool]$StopAnyway, [scriptblock]$Stop) {',
+    'function Invoke-StudioCredentialGuard([string[]]$Locks, [int]$WaitMilliseconds, [scriptblock]$Stop) {',
+    "$ErrorActionPreference = 'Stop'",
     '$studioCredentialHeld = New-Object System.Collections.Generic.List[System.Threading.Mutex]',
-    '$studioCredentialDeadline = [DateTime]::UtcNow.AddMilliseconds($WaitMilliseconds)',
+    '$studioCredentialClock = [Diagnostics.Stopwatch]::StartNew()',
+    'try {',
     'try {',
     'foreach ($studioCredentialName in $Locks) {',
     '$studioCredentialLock = New-Object System.Threading.Mutex($false, $studioCredentialName)',
-    '$studioCredentialWait = [int][Math]::Max(0, ($studioCredentialDeadline - [DateTime]::UtcNow).TotalMilliseconds)',
+    '$studioCredentialWait = [int][Math]::Max([long]0, $WaitMilliseconds - $studioCredentialClock.ElapsedMilliseconds)',
     'try { $studioCredentialTaken = $studioCredentialLock.WaitOne($studioCredentialWait) } catch [System.Threading.AbandonedMutexException] { $studioCredentialTaken = $true }',
     'if ($studioCredentialTaken) { $studioCredentialHeld.Add($studioCredentialLock); continue }',
     '$studioCredentialLock.Dispose()',
-    'if (-not $StopAnyway) { [Console]::Error.WriteLine("Studio held its sign-in lock $studioCredentialName for $WaitMilliseconds ms; stopping nothing so its credential survives"); exit 4 }',
-    '[Console]::Error.WriteLine("Studio held its sign-in lock $studioCredentialName for $WaitMilliseconds ms; stopping anyway")',
-    'break',
+    'throw "Timed out after $WaitMilliseconds ms waiting for $studioCredentialName."',
+    '}',
+    '} catch {',
+    '[Console]::Error.WriteLine("Cannot acquire Studio sign-in locks; stopping nothing to protect the credential. $($_.Exception.Message)")',
+    'exit 4',
     '}',
     '& $Stop',
     '} finally {',
@@ -86,16 +90,18 @@ export function powershellCredentialGuardFunction(): string {
 
 export interface PowershellCredentialGuardOptions {
   waitMs: number;
-  /** Run `stop` even when the locks stay held past `waitMs`. */
-  stopAnyway: boolean;
+  /** Windows stops cannot bypass a pending refresh. */
+  stopAnyway: false;
   locks?: readonly string[];
 }
 
 /** PowerShell running `stop` under `Invoke-StudioCredentialGuard`; the function must be defined earlier in the script. */
 export function powershellCredentialGuardCall(stop: string, options: PowershellCredentialGuardOptions): string {
   const locks = checkedLocks(options.locks ?? STUDIO_CREDENTIAL_LOCKS).map((name) => `'${name}'`).join(', ');
-  const waitMs = Math.max(0, Math.floor(options.waitMs));
-  return `Invoke-StudioCredentialGuard -Locks @(${locks}) -WaitMilliseconds ${waitMs} -StopAnyway $${options.stopAnyway} -Stop {\n${stop}\n}`;
+  if (!locks || options.stopAnyway !== false) throw new Error('Cannot bypass Studio credential locks.');
+  if (!Number.isFinite(options.waitMs)) throw new Error('Invalid Studio credential lock wait.');
+  const waitMs = Math.max(0, Math.min(MAX_CREDENTIAL_LOCK_WAIT_MS, Math.floor(options.waitMs)));
+  return `Invoke-StudioCredentialGuard -Locks @(${locks}) -WaitMilliseconds ${waitMs} -Stop {\n${stop}\n}`;
 }
 
 /** A complete guarded stop: the guard function followed by its call around `stop`. */
@@ -131,12 +137,13 @@ export function resolveCredentialLockHelperPath(): string | undefined {
 /** Wine settings that select Studio's prefix and wineserver, read from the running Studio. */
 const WINE_PREFIX_VARIABLES = ['WINEPREFIX', 'WINESERVER'];
 
-export function wineEnvironmentOf(pid: number, procRoot = '/proc'): Record<string, string> {
+export function wineEnvironmentOf(pid: number, procRoot = '/proc'): Record<string, string> | undefined {
   let content: string;
   try {
     content = readFileSync(`${procRoot}/${pid}/environ`, 'utf8');
   } catch {
-    return {};
+    // Locks in the broker's own prefix would not protect this Studio.
+    return undefined;
   }
   const environment: Record<string, string> = {};
   for (const entry of content.split('\0')) {
@@ -240,20 +247,18 @@ export async function holdWineCredentialLocks(options: WineCredentialLockOptions
   return result;
 }
 
-/**
- * Runs `stop` while holding Studio's credential locks in its Wine prefix. A
- * requested stop proceeds when the locks cannot be taken, after saying why.
- */
+/** A requested stop must not override a refresh, including inside a Wine prefix. */
 export async function withWineCredentialLocks<T>(options: WineCredentialLockOptions, stop: () => Promise<T>): Promise<T> {
   const hold = await holdWineCredentialLocks(options);
   if (hold.status === 'timeout') {
-    console.error(`[studio] Studio held its sign-in lock for ${options.waitMs} ms; stopping anyway.`);
-  } else if (hold.status === 'unavailable') {
-    console.error(`[studio] Could not take Studio's sign-in locks (${hold.reason}); stopping anyway.`);
+    throw new Error(`Studio held its sign-in lock for ${options.waitMs} ms; refusing to stop during a possible credential refresh.`);
+  }
+  if (hold.status === 'unavailable') {
+    throw new Error(`Could not take Studio's sign-in locks (${hold.reason}); refusing to stop.`);
   }
   try {
     return await stop();
   } finally {
-    if (hold.status === 'held') await hold.release();
+    await hold.release();
   }
 }

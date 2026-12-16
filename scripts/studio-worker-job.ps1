@@ -4,7 +4,9 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 [Console]::InputEncoding = $utf8
 [Console]::OutputEncoding = $utf8
 $OutputEncoding = $utf8
-Add-Type -Path (Join-Path $PSScriptRoot 'studio-worker-job.cs')
+$workerSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'studio-worker-job.cs'))
+$guard = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'studio-credential-guard.cs'))
+Add-Type -TypeDefinition ($workerSource + "`n" + $guard)
 # BITS runs jobs only for owners with an interactive logon; the dedicated test
 # account runs through secondary logon, so an installer's BITS downloads never
 # start. Stalled means every download created during this worker's lifetime is
@@ -71,9 +73,9 @@ try {
                 Write-WorkerResponse @{ error = $_.Exception.ToString() }
             }
         }
-        # Ordinary parent exit is EOF, not cancellation. The outer harness job
-        # still kills this broker immediately on cancellation. Do not repeat a
-        # failed explicit drain or extend its already-consumed grace budget.
+        # Ordinary parent exit is EOF, not cancellation. Do not repeat a
+        # failed explicit drain or extend its already-consumed installer grace.
+        # Disposing a job cannot turn a failed lock wait into an implicit kill.
         if (-not $drainAttempted) {
             $eof = $true
             $null = Invoke-WorkerDrain

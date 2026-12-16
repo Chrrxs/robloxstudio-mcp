@@ -153,16 +153,28 @@ export function createTestProfileEnvironment(identity, { sourceSid, targetSid, n
   return env;
 }
 
-export function runTestProfileCommand(command, args, options) {
+export function runTestProfileCommand(command, args, { watchParent = false, ...options } = {}) {
   return new Promise((resolve, reject) => {
     const childOptions = { stdio: 'inherit', ...options };
+    if (watchParent) {
+      // TerminateProcess skips the supervisor's guarded cleanup. Ask it to
+      // clean up via EOF, including when the Node parent itself disappears.
+      childOptions.stdio = ['pipe', 'inherit', 'inherit'];
+      if (process.platform !== 'win32') childOptions.detached = true;
+    }
     if (path.win32.basename(command).toLowerCase() === 'powershell.exe') {
       childOptions.env = windowsPowerShellEnvironment(childOptions.env ?? process.env);
     }
     const child = spawn(command, args, childOptions);
     let cancellationCode;
-    const forwardInterrupt = () => { cancellationCode = 130; child.kill('SIGINT'); };
-    const forwardTermination = () => { cancellationCode = 143; child.kill('SIGTERM'); };
+    const cancel = (code, signal) => {
+      if (cancellationCode !== undefined) return;
+      cancellationCode = code;
+      if (watchParent) child.stdin.end();
+      else child.kill(signal);
+    };
+    const forwardInterrupt = () => cancel(130, 'SIGINT');
+    const forwardTermination = () => cancel(143, 'SIGTERM');
     const cleanup = () => {
       process.removeListener('SIGINT', forwardInterrupt);
       process.removeListener('SIGTERM', forwardTermination);
@@ -433,10 +445,12 @@ async function main() {
       }
       if (payload.nodeExecutable) payload.nodeExecutable = windowsPath(payload.nodeExecutable);
     }
+    // Enrollment needs the console for its one interactive password prompt.
+    const watchParent = payload.mode === 'run';
     result = await runTestProfileCommand('powershell.exe', [
       '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', windowsPath(path.join(scriptsDirectory, 'studio-test-profile.ps1')),
-      '-Payload', encodeTestProfilePayload(payload),
-    ], { cwd: isWsl() ? '/mnt/c/Windows' : process.cwd() });
+      '-Payload', encodeTestProfilePayload(payload), ...(watchParent ? ['-WatchParent'] : []),
+    ], { cwd: isWsl() ? '/mnt/c/Windows' : process.cwd(), watchParent });
     if (releaseSource && snapshot) {
       try {
         const record = finishReleaseRecord({ snapshotDirectory: snapshot.workingDirectory, sourceDirectory, source: releaseSource });

@@ -74,6 +74,12 @@ each connection; call `get_connected_instances` to receive compact standalone
 and edit rows with IDs such as `instance:abc-1ef`. Each row's `peers` object
 maps roles to typed Peer IDs such as `peer:abc-1ef`.
 
+A `carbon stop --list` entry means the Carbon session was registered, not
+that Studio is still connected. If a previously connected ID disappears,
+call `manage_instance` with `action=status` and that `instance_id` or
+`launch_id`. Check `state`, `process_running` and `failure_reason` before
+reconnecting the plugin or relaunching. Do not substitute another worktree's ID.
+
 Temporary multiplayer server and client processes are listed only inside their
 `multiplayerGroups` entry. Its `instances` object maps role-suffixed IDs such as
 `instance:def-234-server` and `instance:567-890-client-1` directly to Peer IDs.
@@ -88,7 +94,13 @@ seconds, while that Studio is still signing in to Roblox. Roblox can replace the
 stored sign-in during automatic sign-in, and ending Studio before it saves the
 replacement signs the Windows account out of Studio. The wait reads only sign-in
 event names and times from Studio's log. It does not count against the close
-timeout, and a Studio that finished signing in closes without delay.
+timeout.
+
+A running Studio can refresh again after startup. On Windows and WSL the
+server acquires both Studio credential locks before terminating a process and
+holds them through exit. If either lock is unavailable or the wait times out,
+the stop fails instead of interrupting a refresh. Leave Studio running and
+retry the close after the refresh finishes.
 
 Closing an edit Studio also closes the multiplayer test windows it started. A
 test window is its own Studio process, and it keeps running after its edit
@@ -357,7 +369,8 @@ Before it stops a Studio it launched, the server also runs the bundled
 `studio-credential-lock.exe` through the same launcher, with the `WINEPREFIX`
 of the running Studio, to hold Studio's sign-in locks until Studio has exited;
 otherwise a Studio stopped while refreshing its sign-in signs out every Studio
-in the prefix. If the helper cannot run, the stop goes ahead and says so.
+in the prefix. If the helper cannot run or cannot acquire the locks, the stop
+fails and leaves Studio running.
 
 Wrappers that start Studio in a new process, such as `proton run`, do not keep
 the PID and are rejected. The same applies to launchers that run Wine inside a
@@ -410,7 +423,7 @@ capture works (see [Host window capture](#host-window-capture)).
 | `ROBLOX_STUDIO_EXE` | Auto-discovered on Windows, WSL, and macOS | Studio executable to launch. Required on native Linux with a Wine launcher, where it must be an existing `RobloxStudioBeta.exe` in the Wine prefix. |
 | `ROBLOX_STUDIO_WINE_LAUNCHER` | Unset | Native Linux only: executable that `exec`s Wine on Studio. See [Native Linux with Wine](#native-linux-with-wine). |
 | `ROBLOX_STUDIO_WINE_START_TIMEOUT_MS` | `60000` | Native Linux with Wine only: how long an authorized launch may take to become `RobloxStudioBeta.exe`, from 1 to 150000 ms. |
-| `ROBLOX_STUDIO_MCP_RESPONSE_BUDGET_MS` | `25000` | Longest a playtest lifecycle call or `wait_until` holds its response, from 1000 to 3600000 ms. Work still running then returns `state: "pending"` with a `requestId` for `get_request_status`. It also caps each `get_request_status` `wait_ms`, including bridge operations and `generate_model` jobs; a capped status reports `waitCappedMs`. Raise it if your MCP client allows longer calls. |
+| `ROBLOX_STUDIO_MCP_RESPONSE_BUDGET_MS` | `25000` | Longest a playtest lifecycle call, `wait_until`, or runtime eval with explicit `timeout_s` waits before returning `state: "pending"` with a `requestId` for `get_request_status`. Range: 1000 to 3600000 ms. It also caps each `get_request_status` `wait_ms`, including bridge operations and `generate_model` jobs; a capped status reports `waitCappedMs`. Raise it if your MCP client allows longer calls. |
 | `ROBLOX_STUDIO_BROKER_IDLE_EXIT_MS` | `600000` | How long the port owner keeps the Studio port unused after its MCP client goes away. `0` ends the server with its MCP client. See [When the MCP client goes away](#when-the-mcp-client-goes-away). |
 
 Creator Store audio preview requires the `legacy-asset:manage` scope (Legacy

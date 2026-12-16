@@ -1,6 +1,6 @@
 import { readRbxmInput } from '../rbxm-input.js';
 import { StudioHttpClient } from './studio-client.js';
-import { BridgeService, isValidOperationId, MAX_OPERATION_ID_LENGTH, MAX_OPERATION_WAIT_MS, MultiplayerGroupInUseError, RequestFailure, RoutingFailure, StudioOperationError } from '../bridge-service.js';
+import { BridgeService, disconnectedInstanceError, isValidOperationId, MAX_OPERATION_ID_LENGTH, MAX_OPERATION_WAIT_MS, MultiplayerGroupInUseError, RequestFailure, RoutingFailure, StudioOperationError } from '../bridge-service.js';
 import type { PublicStudioPeer, RequestStatus, StudioPeer } from '../bridge-service.js';
 import {
   openCloudAssetUploadLimitBytes,
@@ -613,7 +613,7 @@ export function responseBudgetMs(env: NodeJS.ProcessEnv = process.env): number {
     : DEFAULT_RESPONSE_BUDGET_MS;
 }
 
-/** eval_*_runtime wait_until polling. */
+/** eval_*_runtime code and optional wait_until polling. */
 export interface RuntimeWaitOptions {
   wait_until?: string;
   timeout_s?: number;
@@ -1956,11 +1956,7 @@ export class RobloxStudioTools {
     if (instance_id !== undefined) {
       const resolvedInstanceId = this.bridge.resolveConnectedInstanceId(instance_id);
       if (resolvedInstanceId === undefined) {
-        throw new RoutingFailure({
-          code: 'unrecognized_instance_id',
-          message: `instance_id "${instance_id}" is not connected. Pass a connected top-level or grouped role-suffixed Instance ID.`,
-          data: this._routingErrorData(),
-        });
+        throw new RoutingFailure(disconnectedInstanceError(instance_id, this._routingErrorData()));
       }
       return resolvedInstanceId;
     }
@@ -2932,16 +2928,54 @@ export class RobloxStudioTools {
     signal: AbortSignal | undefined,
   ): Promise<ToolCallResult> {
     const condition = wait.wait_until;
+    const seconds = wait.timeout_s;
+    if (seconds !== undefined && (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0 || seconds > MAX_WAIT_TIMEOUT_S)) {
+      throw new Error(`${tool} timeout_s must be a number above 0 and at most ${MAX_WAIT_TIMEOUT_S}`);
+    }
+    // /proxy takes integer milliseconds, including for fractional timeout_s.
+    const requestedMs = seconds === undefined ? undefined : Math.ceil(seconds * 1000);
     if (condition === undefined) {
-      return this._textResult(await this._callSingle('/api/eval-runtime', { code }, target, instance_id, undefined, undefined, operation_id));
+      const budget = responseBudgetMs();
+      // Leave the default bridge timeout and synchronous recovery contract
+      // alone when no deadline was requested.
+      if (requestedMs === undefined || requestedMs <= budget) {
+        return this._textResult(await this._callSingle('/api/eval-runtime', { code }, target, instance_id, requestedMs, undefined, operation_id));
+      }
+
+      // Admit once on the port owner. Only the wait ends at the response
+      // budget; neither an HTTP disconnect nor a proxy exit cancels the eval.
+      const replyBy = Date.now() + budget;
+      return this._withSinglePeer(target, instance_id, signal, async (peerId) => {
+        signal?.throwIfAborted();
+        let status = await this.client.submit('/api/eval-runtime', { code }, peerId, requestedMs, operation_id);
+        const { requestId } = status;
+        const waitMs = replyBy - Date.now();
+        let statusError: string | undefined;
+        if (status.state === 'pending' && waitMs > 0) {
+          try {
+            const updated = await this.bridge.getRequestStatusEverywhere(requestId, waitMs, signal);
+            if (!updated) return this._requestStatusResult(requestId, updated);
+            status = updated;
+          } catch (error) {
+            // A lost proxy status reply must not lose the recovery ID or
+            // suggest resubmitting code that the primary already accepted.
+            statusError = errorMessage(error);
+          }
+        }
+        if (status.state !== 'pending') {
+          return this._textResult(await this.bridge.replayRetained(status, peerId) as StudioToolResponse);
+        }
+        return this._requestStatusResult(requestId, status, {
+          tool, action: 'code', statusError,
+          next: `Call get_request_status with request_id="${requestId}" and wait_ms up to ${budget} to collect the response. Do not repeat the eval.`,
+        });
+      });
     }
     if (typeof condition !== 'string' || !condition.trim()) {
       throw new Error(`${tool} wait_until must be a non-empty Luau expression or code block`);
     }
-    const timeoutS = wait.timeout_s ?? DEFAULT_WAIT_TIMEOUT_S;
-    if (typeof timeoutS !== 'number' || !Number.isFinite(timeoutS) || timeoutS <= 0 || timeoutS > MAX_WAIT_TIMEOUT_S) {
-      throw new Error(`${tool} timeout_s must be a number above 0 and at most ${MAX_WAIT_TIMEOUT_S}`);
-    }
+    const timeoutS = seconds ?? DEFAULT_WAIT_TIMEOUT_S;
+    const timeoutMs = requestedMs ?? DEFAULT_WAIT_TIMEOUT_S * 1000;
     const pollMs = wait.poll_ms ?? DEFAULT_WAIT_POLL_MS;
     if (!Number.isInteger(pollMs) || pollMs < 50 || pollMs > 10_000) {
       throw new Error(`${tool} poll_ms must be an integer from 50 to 10000`);
@@ -2950,22 +2984,25 @@ export class RobloxStudioTools {
     // instance_id, so it can reach a different peer than an explicit client-N.
     const requestedTarget = typeof target === 'string' ? target : target.requested;
     return this._withinResponseBudget(tool, 'wait_until', [instance_id, requestedTarget, code, condition, timeoutS, pollMs, operation_id], async (signal) => {
-      const intervalMs = Math.max(pollMs, Math.ceil(timeoutS * 1000 / MAX_WAIT_PROBES));
+      const intervalMs = Math.max(pollMs, Math.ceil(timeoutMs / MAX_WAIT_PROBES));
       const startedAt = Date.now();
-      const deadline = startedAt + timeoutS * 1000;
+      const deadline = startedAt + timeoutMs;
       const finish = (body: Record<string, unknown>) => this._textResult({ ...body, elapsed_ms: Date.now() - startedAt });
       // Once a request has been routed, a later routing failure means the peer
       // left mid-wait; before that it is the caller's targeting error.
       let routedRole: string | undefined;
-      const send = (data: { code: string }, timeoutMs?: number, requestSignal?: AbortSignal, operationId?: string) =>
-        this._withSinglePeer(target, instance_id, requestSignal, (targetPeerId) => {
+      const send = (data: { code: string }, limitMs: number, requestSignal?: AbortSignal, operationId?: string) =>
+        this._withSinglePeer<StudioToolResponse | undefined>(target, instance_id, requestSignal, (targetPeerId) => {
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) return Promise.resolve(undefined);
           routedRole = this.bridge.getPeerById(targetPeerId)?.role
             ?? (typeof target === 'string' ? target : target.requested ?? target.fallback);
-          return this._requestPeer('/api/eval-runtime', data, targetPeerId, timeoutMs, requestSignal, operationId);
+          return this._requestPeer('/api/eval-runtime', data, targetPeerId, Math.min(limitMs, remainingMs), requestSignal, operationId);
         });
       let codeResult: Record<string, unknown> = {};
       if (code) {
-        const response = await send({ code }, undefined, undefined, operation_id);
+        const response = await send({ code }, timeoutMs, undefined, operation_id);
+        if (!response) return finish({ satisfied: false, polls: 0, error: 'timeout_s expired before code could be sent.' });
         if (response.ok !== true) {
           return finish({ ...response, satisfied: false, polls: 0, error: `code failed, so wait_until was not polled: ${String(response.error ?? 'unknown error')}` });
         }
@@ -2979,11 +3016,15 @@ export class RobloxStudioTools {
       let polls = 0;
       let lastValue: string | undefined;
       let lastError: string | undefined;
-      for (;;) {
+      while (Date.now() < deadline) {
         signal?.throwIfAborted();
         polls += 1;
         try {
-          const response = await send({ code: probe }, Math.max(1_000, Math.min(10_000, deadline - Date.now())), signal);
+          const response = await send({ code: probe }, 10_000, signal);
+          if (!response) {
+            polls -= 1;
+            break;
+          }
           const reply = response.ok === true && typeof response.result === 'string' ? response.result : undefined;
           if (reply !== undefined && (reply.startsWith('T') || reply.startsWith('F'))) {
             lastValue = reply.slice(1);

@@ -111,9 +111,11 @@ function connect(mode, configuration, { env, cwd, toWindowsPath, spawnProcess = 
     child.stdout.ref?.();
     child.stderr.ref?.();
     const deadline = Promise.withResolvers();
+    // On an early drain failure, the owning broker still does one guarded
+    // cleanup in finally (30 s lock wait + 30 s to verify exit).
     const timeout = setTimeout(() => deadline.resolve(
       new Error('Studio worker broker did not exit; retaining worker directory'),
-    ), 15000);
+    ), mode === 'Broker' ? 75000 : 15000);
     const error = await Promise.race([completion.promise, deadline.promise]);
     clearTimeout(timeout);
     unref();
@@ -140,7 +142,8 @@ export async function createStudioWorkerJob(options) {
       drainResult ??= (async () => {
         let drainError;
         try {
-          const result = await connection.request({ op: 'drain' }, 645000);
+          // 10 min installer grace + 30 s refresh guard + 30 s exit + IPC.
+          const result = await connection.request({ op: 'drain' }, 675000);
           if (result?.drained !== true) throw new Error('Studio worker job drain was not confirmed; retaining worker directory');
           if (result.deferredUpdate === true) {
             process.stderr.write(

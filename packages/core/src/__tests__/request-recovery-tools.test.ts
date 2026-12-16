@@ -18,6 +18,11 @@ function parse(result: unknown): Record<string, unknown> {
 
 const MAIN = 'game.ServerScriptService.Main';
 
+beforeEach(() => {
+  jest.replaceProperty(process, 'env', { ...process.env, ROBLOX_STUDIO_MCP_RESPONSE_BUDGET_MS: '25000' });
+});
+afterEach(() => { jest.restoreAllMocks(); });
+
 // Write tools whose retries join one retained operation, called the way an MCP
 // client calls them. transport is the Peer the request is delivered to.
 const RECOVERABLE_WRITES: Array<[string, string, Record<string, unknown>]> = [
@@ -110,6 +115,64 @@ describe('mutation recovery tools', () => {
     expect(bridge.claimNextRequestForTransport(transport, 'socket')).toBeNull();
   });
 
+  test.each([
+    ['eval_server_runtime', 'server', 'instance:runtime'],
+    ['eval_client_runtime', 'client', 'instance:client'],
+  ])('%s: a 70 s code-only eval outlives the response budget and settles once after 33 s', async (tool, peer, instance) => {
+    const operationId = `slow-${tool}`;
+    const args = { instance_id: instance, code: 'task.wait(33); return 42', timeout_s: 70, operation_id: operationId };
+    const caller = new AbortController();
+    const first = TOOL_HANDLERS[tool](tools, args, { signal: caller.signal });
+    const delivery = bridge.claimNextRequestForTransport(peer, 'socket');
+    expect(delivery).toMatchObject({ requestId: operationId, remainingMs: 70_000 });
+    bridge.observeTransportProgress(peer, operationId, 'executing');
+
+    await jest.advanceTimersByTimeAsync(25_000);
+    expect(parse(await first)).toMatchObject({ state: 'pending', requestId: operationId, stage: 'executing' });
+    caller.abort();
+    const status = tools.getRequestStatus(operationId, 15_000);
+    await jest.advanceTimersByTimeAsync(8_000);
+    expect(bridge.getRequestStatus(operationId)).toMatchObject({ state: 'pending', stage: 'executing' });
+    const response = { ok: true, bridge: 'ok', result: '42', output: [] };
+    bridge.settleTransportResponse(peer, operationId, response);
+    expect(parse(await status)).toMatchObject({ state: 'settled', outcome: 'success', response });
+    expect(parse(await TOOL_HANDLERS[tool](tools, args))).toEqual(response);
+    await expect(TOOL_HANDLERS[tool](tools, { ...args, code: 'return 43' })).rejects.toMatchObject({ code: 'operation_id_collision' });
+    expect(bridge.claimNextRequestForTransport(peer, 'socket')).toBeNull();
+  });
+
+  test('time spent routing comes out of the response budget, not the Studio timeout', async () => {
+    jest.spyOn(bridge, 'refreshTopologyForRouting').mockImplementationOnce(() => new Promise<void>(resolve => setTimeout(resolve, 1200)));
+    const first = tools.evalServerRuntime('return 42', 'instance:runtime', 'slow-route', { timeout_s: 70 });
+    await jest.advanceTimersByTimeAsync(1200);
+    expect(bridge.claimNextRequestForTransport('server', 'socket')).toMatchObject({ remainingMs: 70_000 });
+    await jest.advanceTimersByTimeAsync(23_800);
+    expect(parse(await first)).toMatchObject({ state: 'pending', requestId: 'slow-route' });
+  });
+
+  test('an explicit code deadline still ends the bridge wait; a late Luau result is recoverable', async () => {
+    const evalCall = tools.evalServerRuntime('task.wait(80)', 'instance:runtime', undefined, { timeout_s: 70 });
+    const { requestId } = bridge.claimNextRequestForTransport('server', 'socket')!;
+    await jest.advanceTimersByTimeAsync(69_999);
+    expect(parse(await evalCall)).toMatchObject({ state: 'pending', requestId });
+    expect(bridge.getRequestStatus(requestId)?.state).toBe('pending');
+    await jest.advanceTimersByTimeAsync(1);
+    expect(bridge.getRequestStatus(requestId)).toMatchObject({ state: 'timed_out', outcome: 'unknown' });
+    const response = { ok: false, error: 'scenario failed', output: [] };
+    bridge.settleTransportResponse('server', requestId, response);
+    expect(parse(await tools.getRequestStatus(requestId))).toMatchObject({ state: 'settled', outcome: 'error', response });
+  });
+
+  test('a fractional code timeout rounds up to integer milliseconds and expires before dispatch', async () => {
+    const call = tools.evalServerRuntime('return 1', 'instance:runtime', 'short', { timeout_s: 0.2501 });
+    const failure = expect(call).rejects.toMatchObject({ code: 'request_timeout', details: { outcome: 'not_executed' } });
+    await jest.advanceTimersByTimeAsync(250);
+    expect(bridge.getRequestStatus('short')?.state).toBe('pending');
+    await jest.advanceTimersByTimeAsync(1);
+    await failure;
+    expect(bridge.claimNextRequestForTransport('server', 'socket')).toBeNull();
+  });
+
   test('after the retention window a retry is a new operation, as documented', async () => {
     const args = { instancePath: MAIN, afterLine: 1, newContent: 'print(1)', operation_id: 'expiring', instance_id: 'instance:recovery' };
     const first = TOOL_HANDLERS.insert_script_lines(tools, args);
@@ -198,11 +261,11 @@ describe('mutation recovery tools', () => {
   });
 });
 
-describe('script write preconditions through a proxy', () => {
+describe('mutation recovery through a proxy', () => {
   // An older primary's plugin ignores expectedRevision(s) and writes part of a
   // bulk plan before finding the cap; its /topology lacks script_preconditions.
   async function withProxy(
-    options: { olderPrimary?: boolean; dropFirstProxyResponse?: boolean },
+    options: { olderPrimary?: boolean; dropFirstProxyResponse?: boolean; dropStatusWait?: boolean },
     run: (context: {
       primary: BridgeService; proxyTools: RobloxStudioTools; proxyBodies: Record<string, unknown>[]; dispatched: string[];
     }) => Promise<void>,
@@ -229,6 +292,9 @@ describe('script write preconditions through a proxy', () => {
     const fetchMock = jest.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = new URL(String(input));
       const path = `${url.pathname}${url.search}`;
+      if (options.dropStatusWait && url.pathname === '/request-status' && url.searchParams.has('waitMs')) {
+        throw new TypeError('lost status reply');
+      }
       if (init?.method === 'POST') proxyBodies.push(JSON.parse(String(init.body)));
       const response = init?.method === 'POST'
         ? await request(app).post(path).set('Content-Type', 'application/json').send(String(init.body))
@@ -247,16 +313,44 @@ describe('script write preconditions through a proxy', () => {
       return new Response(text, { status: response.status, headers: { 'Content-Type': 'application/json' } });
     });
     const proxy = new ProxyBridgeService('http://primary');
+    const proxyTools = new RobloxStudioTools(proxy);
     try {
       await proxy.waitForInitialRefresh();
-      await run({ primary, proxyTools: new RobloxStudioTools(proxy), proxyBodies, dispatched });
+      await run({ primary, proxyTools, proxyBodies, dispatched });
     } finally {
       proxy.stop();
+      await proxyTools.dispose();
       fetchMock.mockRestore();
       primary.clearAllPendingRequests();
       await app.cleanup();
     }
   }
+
+  test('a long eval is admitted on the primary and a fast Luau failure is returned directly', async () => {
+    await withProxy({}, async ({ primary, proxyTools, proxyBodies }) => {
+      primary.registerPeer({ peerId: 'server', transportPeerId: 'server', instanceId: 'instance:proxy', role: 'server' });
+      const failure = { ok: false, bridge: 'ok', error: 'scenario failed', output: [] };
+      primary.onRequestAvailable((peer) => {
+        const request = primary.claimNextRequestForTransport(peer, 'socket');
+        if (request) primary.settleTransportResponse(peer, request.requestId, failure);
+      });
+      const result = await proxyTools.evalServerRuntime('error("scenario failed")', 'instance:proxy', 'proxied-eval', { timeout_s: 70 });
+      expect(parse(result)).toEqual(failure);
+      expect(proxyBodies).toEqual([expect.objectContaining({ operationId: 'proxied-eval', submit: true, timeoutMs: 70_000 })]);
+    });
+  });
+
+  test('a lost proxy status reply still returns the generated recovery ID without repeating the eval', async () => {
+    await withProxy({ dropStatusWait: true }, async ({ primary, proxyTools, proxyBodies }) => {
+      primary.registerPeer({ peerId: 'server', transportPeerId: 'server', instanceId: 'instance:proxy', role: 'server' });
+      const result = await proxyTools.evalServerRuntime('return 42', 'instance:proxy', undefined, { timeout_s: 70 });
+      const request = primary.claimNextRequestForTransport('server', 'socket')!;
+      expect(parse(result)).toMatchObject({ state: 'pending', requestId: request.requestId, statusError: 'lost status reply' });
+      primary.settleTransportResponse('server', request.requestId, { ok: true, result: '42' });
+      expect(parse(await proxyTools.getRequestStatus(request.requestId))).toMatchObject({ state: 'settled', response: { result: '42' } });
+      expect(proxyBodies).toHaveLength(1);
+    });
+  });
 
   test('a current primary receives the revision and the caller operation ID', async () => {
     await withProxy({}, async ({ proxyTools, proxyBodies }) => {

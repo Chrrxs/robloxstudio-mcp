@@ -133,6 +133,7 @@ local modules = {
 }
 local unused = {'RuntimeLogBuffer', 'MemoryHandlers', 'SceneAnalysisHandlers', 'CaptureHandlers', 'CaptureTransfer', 'InputHandlers', 'MetadataHandlers', 'EvalRuntimeHandlers', 'BreakpointHandlers', 'MicroProfilerHandlers', 'SimulationHandlers', 'LuauExec', 'HttpDiagnostics', 'TopologyId'}
 for _, name in ipairs(unused) do modules[name] = {} end
+modules.EvalRuntimeHandlers.evalRuntime = function() return {ok = true, result = 'Ttrue'} end
 local runtime = {
   getModule = function(_, _, name) return assert(modules[name], name) end,
   import = function(_, location, ...)
@@ -276,6 +277,14 @@ assert(clientExpired.error == 'client_broker_expired' and clientExpired.stage ==
 assert(captures == capturedBeforeExpiry, 'expired envelope must not start profiling')
 local legacy = remote.OnClientInvoke({endpoint = endpoint, data = {duration_ms = 100}})
 assert(legacy.success, 'older broker envelopes retain existing healthy behavior')
+
+-- The final eval probe can have less time than the usual response reserve.
+endpoint = '/api/eval-runtime'
+local probe = dispatch(0.2)
+advance(0.2)
+assert(probe.result and probe.result.result == 'Ttrue', '200 ms eval was refused before reaching the client')
+assert(lastEnvelope.remainingMs > 0 and lastEnvelope.remainingMs < 200)
+endpoint = '/api/capture-script-profiler'
 
 mode = 'hang'
 local disconnected = dispatch()

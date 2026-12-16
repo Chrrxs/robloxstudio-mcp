@@ -19,6 +19,20 @@ const server = http.createServer(async (request, response) => {
   });
 
   response.setHeader('content-type', 'application/json');
+  if (request.url === '/mcp/eval_server_runtime') {
+    response.end(JSON.stringify({ state: 'pending', requestId: body.operation_id, tool: 'eval_server_runtime' }));
+    return;
+  }
+  if (request.url === '/mcp/get_request_status') {
+    const status = { requestId: body.request_id, targetPeerId: 'server' };
+    const polls = requests.filter(entry => entry.body.request_id === body.request_id).length;
+    response.end(JSON.stringify(polls === 1
+      ? { ...status, state: 'pending' }
+      : body.request_id === 'failed'
+        ? { ...status, state: 'settled', outcome: 'error', error: { message: 'delivery failed' } }
+        : { ...status, state: 'settled', outcome: 'success', response: { ok: true, result: '42' } }));
+    return;
+  }
   if (body.action === 'fail') {
     response.statusCode = 500;
     response.end(JSON.stringify({
@@ -87,6 +101,12 @@ try {
     ),
     /HTTP 200.*close refused/,
   );
+  const evalCode = operation_id => callMcpHttpTool('eval_server_runtime', {
+    code: 'return 42', timeout_s: 70, operation_id,
+  }, { port: address.port, env: { ROBLOX_STUDIO_AUTH_TOKEN: 'runner-test-token' } });
+  assert.deepEqual(await evalCode('success'), { ok: true, result: '42' });
+  await assert.rejects(evalCode('failed'), /delivery failed/);
+
   await assert.rejects(
     callMcpHttpTool('manage_instance', { action: 'status' }, {
       port: address.port,

@@ -78,10 +78,11 @@ export async function callMcpHttpTool(
       }
       // A collected thrown error carries an error string, so this request throws as the original would.
       const status = await requestMcpHttpTool('get_request_status', { request_id: body.requestId, wait_ms: waitMs }, { port, env, timeoutMs: remainingMs });
-      body = collectedToolResult(toolName, { body: status, isError: false }).body;
-      if (!isPendingToolCall(toolName, body) && typeof body?.error === 'string' && body.error) {
+      const collected = collectedToolResult(toolName, { body: status, isError: false });
+      body = collected.body;
+      if (collected.isError || (typeof body?.error === 'string' && body.error)) {
         throw new McpHttpToolError(
-          `MCP HTTP tool ${toolName} failed: ${body.message ?? body.error}`,
+          `MCP HTTP tool ${toolName} failed: ${errorDetail(body, body?.error?.message ?? 'unknown error')}`,
           { responseReceived: true, status: 200, body },
         );
       }

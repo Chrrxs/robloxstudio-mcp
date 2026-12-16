@@ -10,6 +10,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { closeStudioProcess } from '../scripts/studio-lifecycle.mjs';
 import {
   McpClient,
   runTest,
@@ -29,9 +30,21 @@ function powershell(script) {
 function clientProcessesSince(startedAt) {
   const output = powershell(`
 $ErrorActionPreference = 'Stop'
-$clients = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'RobloxStudio%'" |
-  Where-Object { $_.CommandLine -match 'StartClient' } |
-  ForEach-Object { @{ pid = $_.ProcessId; created = ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() } })
+$currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$clients = @(foreach ($candidate in (Get-CimInstance Win32_Process -Filter "Name = 'RobloxStudioBeta.exe'")) {
+  if ($candidate.CommandLine -notmatch 'StartClient' -or $candidate.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { continue }
+  if ((Invoke-CimMethod -InputObject $candidate -MethodName GetOwnerSid).Sid -ne $currentSid) { continue }
+  try { $studio = [Diagnostics.Process]::GetProcessById($candidate.ProcessId) } catch [ArgumentException] { continue }
+  try {
+    $null = $studio.Handle
+    # CIM timestamps lose precision. Match to milliseconds, but retain exact FILETIME for the close.
+    $start = $studio.StartTime
+    $created = ([DateTimeOffset]$start).ToUnixTimeMilliseconds()
+    if ($created -eq ([DateTimeOffset]$candidate.CreationDate).ToUnixTimeMilliseconds()) {
+      @{ processId = $studio.Id; startedAtFileTime = $start.ToUniversalTime().ToFileTimeUtc().ToString(); created = $created }
+    }
+  } finally { $studio.Dispose() }
+})
 ConvertTo-Json -Compress -InputObject $clients
 `);
   const processes = output ? JSON.parse(output) : [];
@@ -61,7 +74,8 @@ await runTest('multiplayer leave_client removes a client whose process exited', 
 
     const candidates = clientProcessesSince(startedAt);
     assert(candidates.length >= 2, `found this test's client Studio processes (${JSON.stringify(candidates)})`);
-    powershell(`Stop-Process -Id ${Number(candidates[0].pid)} -Force`);
+    const closed = await closeStudioProcess(candidates[0]);
+    assert(closed.status === 'stopped', 'the selected client was still running at exact close');
     const killedAt = Date.now();
 
     let flagged;

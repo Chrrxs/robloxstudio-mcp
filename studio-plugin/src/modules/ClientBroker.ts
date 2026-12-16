@@ -858,8 +858,10 @@ function beginClientCall(
 ): ClientCall {
 	const startedAt = os.clock();
 	const remaining = context.deadlineAt - startedAt;
-	// Short budgets (runtime log fan-out uses 5 s) keep most of their time.
-	const reserve = reserveSeconds ?? math.clamp(remaining * 0.2, 0.25, CLIENT_RESPONSE_RESERVE_SECONDS);
+	// Eval deadlines (including a final wait_until probe) can be shorter
+	// than the usual 250 ms reserve. Leave time to actually invoke the client.
+	const minimumReserve = endpoint === "/api/eval-runtime" ? 0 : 0.25;
+	const reserve = reserveSeconds ?? math.clamp(remaining * 0.2, minimumReserve, CLIENT_RESPONSE_RESERVE_SECONDS);
 	let deadlineAt = context.deadlineAt - reserve;
 	if (maxWaitSeconds !== undefined) deadlineAt = math.min(deadlineAt, startedAt + maxWaitSeconds);
 	return { entry, target, endpoint, context, startedAt, deadlineAt };

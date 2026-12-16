@@ -241,6 +241,19 @@ describe('Wine Studio /proc enumeration', () => {
     ]);
   });
 
+  test('refuses to take locks in an unverified Wine prefix', async () => {
+    addProcess(200, ['C:\\Roblox\\RobloxStudioBeta.exe'], 'RobloxStudioBet', 'S', 12345);
+    const signal = jest.spyOn(process, 'kill').mockReturnValue(true);
+    try {
+      await expect(stopWineStudio(200, readWineProcessStartTime(200, procRoot)!, 1000, procRoot, {
+        launcher: '/bin/false',
+      })).rejects.toThrow(/Cannot verify Studio's Wine prefix/u);
+      expect(signal).not.toHaveBeenCalled();
+    } finally {
+      signal.mockRestore();
+    }
+  });
+
   test('a missing /proc root is an enumeration failure, not an empty observation', () => {
     expect(() => listWineStudioProcesses(path.join(procRoot, 'missing'))).toThrow();
   });
@@ -427,7 +440,7 @@ describe('Wine Studio launcher', () => {
       const startedAt = readWineProcessStartTime(pid)!;
       await stopWineStudio(pid, (BigInt(startedAt) + 10000000n).toString(), 1000);
       expect(hasExited(pid)).toBe(false);
-      await stopWineStudio(pid, startedAt, 1000);
+      await stopWineStudio(pid, startedAt, 1000, undefined, { launcher: studioLauncher() });
       await exited;
     } finally {
       child.kill('SIGKILL');
@@ -481,17 +494,18 @@ describe('Wine Studio stops hold Studio sign-in locks', () => {
     }
   });
 
-  linuxTest('a requested stop still stops Studio when the locks cannot be taken', async () => {
+  linuxTest('a requested stop leaves Studio running on lock timeout or helper failure', async () => {
     const child = spawn('sleep', ['30'], { stdio: 'ignore' });
-    const exited = new Promise((resolve) => child.once('exit', resolve));
-    const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const timeoutLauncher = path.join(fixture, 'busy.sh');
+    writeFileSync(timeoutLauncher, '#!/bin/sh\necho timeout\n', { mode: 0o755 });
     try {
       const pid = child.pid!;
-      await stopWineStudio(pid, readWineProcessStartTime(pid)!, 2000, undefined, { launcher: '/bin/false' });
-      await exited;
-      expect(errors).toHaveBeenCalledWith(expect.stringMatching(/Could not take Studio's sign-in locks.*stopping anyway/u));
+      const startedAt = readWineProcessStartTime(pid)!;
+      for (const launcher of [timeoutLauncher, '/bin/false']) {
+        await expect(stopWineStudio(pid, startedAt, 2000, undefined, { launcher })).rejects.toThrow(/refusing to stop/u);
+        expect(hasExited(pid)).toBe(false);
+      }
     } finally {
-      errors.mockRestore();
       child.kill('SIGKILL');
     }
   });
@@ -739,7 +753,7 @@ describe('Wine host managed Studio lifecycle', () => {
   linuxTest('a gate that dies before the exit listener is attached is recorded as exited', async () => {
     let killedGate = false;
     class KillGateOnFirstPersist extends ManagedInstanceRegistry {
-      override async upsert(record: ManagedInstanceRegistryRecord): Promise<void> {
+      override async upsert(record: ManagedInstanceRegistryRecord): Promise<ManagedInstanceRegistryRecord> {
         if (!killedGate && record.processAuthorizationState === 'pending' && record.nativeProcessId) {
           killedGate = true;
           const pid = record.nativeProcessId;
@@ -747,7 +761,7 @@ describe('Wine host managed Studio lifecycle', () => {
           // Reaped means Node has already emitted the child's exit event.
           await waitUntil(() => hasExited(pid));
         }
-        await super.upsert(record);
+        return super.upsert(record);
       }
     }
     // No grace period: two misses alone confirm an exit.

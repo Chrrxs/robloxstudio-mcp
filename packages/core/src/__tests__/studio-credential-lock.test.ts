@@ -13,15 +13,22 @@ import {
 import { buildWindowsStudioStartScript, buildWindowsStudioStopManyScript, buildWindowsStudioStopScript } from '../studio-instance-manager.js';
 
 const helperPath = path.join(process.cwd(), 'assets', CREDENTIAL_LOCK_HELPER_NAME);
-// Windows interop runs the helper and PowerShell against the host's real mutexes.
+// Use real Windows synchronization, never Studio's real mutex names.
+const windowsTest = process.platform === 'win32' || process.env.WSL_DISTRO_NAME ? test : test.skip;
 const wslTest = process.env.WSL_DISTRO_NAME ? test : test.skip;
 
 function testLock(): string {
   return `rsmcp-test-credential-lock-${randomUUID()}`;
 }
 
-function powershell(script: string): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { encoding: 'utf8' });
+function syntheticLocks(script: string, locks: string[] = STUDIO_CREDENTIAL_LOCKS.map(testLock)): string {
+  return STUDIO_CREDENTIAL_LOCKS.reduce((text, name, index) => text.replaceAll(name, locks[index]), script);
+}
+
+function powershell(script: string, input = ''): { status: number | null; stdout: string; stderr: string } {
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    input, encoding: 'utf8', timeout: 20_000, windowsHide: true,
+  });
   return { status: result.status, stdout: result.stdout.trim(), stderr: result.stderr };
 }
 
@@ -52,6 +59,11 @@ describe('Studio credential lock', () => {
     expect(createHash('sha256').update(readFileSync(helperPath)).digest('hex')).toBe(CREDENTIAL_LOCK_HELPER_SHA256);
   });
 
+  test('the native job guard takes the same sign-in locks in the same order', () => {
+    const source = readFileSync(path.resolve('../../scripts/studio-credential-guard.cs'), 'utf8');
+    expect(source.match(/www\.roblox\.com-[A-Za-z0-9-]+/gu)).toEqual(STUDIO_CREDENTIAL_LOCKS);
+  });
+
   test('Windows stops take both sign-in locks before killing and release them only after exit', () => {
     for (const script of [
       buildWindowsStudioStopScript(4242, '133700123456'),
@@ -61,7 +73,10 @@ describe('Studio credential lock', () => {
       expect(call).toBeGreaterThan(0);
       for (const name of STUDIO_CREDENTIAL_LOCKS) expect(script.indexOf(name)).toBeGreaterThan(call);
       const kill = script.indexOf('$studio.Kill()', script.indexOf('function Stop-ExactStudio') + 1);
-      expect(script.slice(call)).toContain('-StopAnyway $true');
+      expect(script).not.toContain('StopAnyway');
+      expect(script).toContain('exit 4');
+      expect(script).toContain('$studio.Handle');
+      expect(script.indexOf('$studio.Handle')).toBeLessThan(script.indexOf('$studio.StartTime'));
       expect(script.slice(call)).toContain('WaitForExit()');
       expect(kill).toBeGreaterThan(-1);
     }
@@ -69,14 +84,15 @@ describe('Studio credential lock', () => {
 
   test('a launch aborted after Studio resumed holds the locks; one aborted while suspended does not', () => {
     const script = buildWindowsStudioStartScript('C:\\Studio\\RobloxStudioBeta.exe', [], undefined, undefined, undefined);
-    const resumed = script.slice(script.indexOf('$launch.Resume()'), script.indexOf('} elseif ($command -eq "MCP_STUDIO_LAUNCH_ABORT")'));
-    expect(resumed).toMatch(/Invoke-StudioCredentialGuard -Locks[^\n]*\n\$launch\.Abort\(\)/u);
-    const suspended = script.slice(script.indexOf('} elseif ($command -eq "MCP_STUDIO_LAUNCH_ABORT")'));
-    expect(suspended.split('\n')[0]).toContain('{ $launch.Abort(); $accepted = $true }');
-    expect(script.slice(script.indexOf('} finally {'))).toContain('if ($resumed) { Invoke-StudioCredentialGuard');
+    expect(script).toContain('ConfigureKillOnClose(jobHandle, true)');
+    expect(script).toMatch(/ConfigureKillOnClose\(job, false\);\s+if \(ResumeThread\(thread\)/u);
+    expect(script).toContain('if ($launch.Suspended) { $launch.Abort() } else {');
+    expect(script).toMatch(/Invoke-StudioCredentialGuard -Locks[^\n]*\n\$launch\.Abort\(\)/u);
+    expect(script).not.toContain('StopAnyway');
+    expect(script).toContain('TerminateJobObject(job, 1)');
   });
 
-  wslTest('the PowerShell guard waits for a Studio holding a lock, then stops', async () => {
+  windowsTest('the PowerShell guard waits for a Studio holding a lock, then stops', async () => {
     const lock = testLock();
     const holder = await holdLock(lock, 3);
     const started = Date.now();
@@ -89,25 +105,19 @@ describe('Studio credential lock', () => {
     expect(elapsed).toBeGreaterThanOrEqual(1500);
   });
 
-  wslTest('the PowerShell guard refuses or proceeds past a stuck holder, and releases on exit', async () => {
+  windowsTest('the guard refuses a mutex creation error and releases on exit', () => {
     const lock = testLock();
-    const holder = await holdLock(lock, 30);
-    try {
-      expect(powershell(withPowershellCredentialGuard("[Console]::Out.WriteLine('stopped')", {
-        waitMs: 300, stopAnyway: false, locks: [lock],
-      }))).toMatchObject({ status: 4, stdout: '' });
-      expect(powershell(withPowershellCredentialGuard("[Console]::Out.WriteLine('stopped')", {
-        waitMs: 300, stopAnyway: true, locks: [lock],
-      }))).toMatchObject({ status: 0, stdout: 'stopped' });
-    } finally {
-      holder.kill();
-    }
+    const event = `$blockingEvent = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, '${lock}')`;
+    const guard = withPowershellCredentialGuard("[Console]::Out.WriteLine('stopped')", {
+      waitMs: 300, stopAnyway: false, locks: [testLock(), lock],
+    });
+    expect(powershell(`${event}\n${guard}`)).toMatchObject({ status: 4, stdout: '' });
     const exiting = testLock();
     expect(powershell(withPowershellCredentialGuard('exit 3', { waitMs: 1000, stopAnyway: false, locks: [exiting] })).status).toBe(3);
     expect(probe(exiting)).toBe('True');
   });
 
-  wslTest('the guarded stop script ends the exact process and waits for it', async () => {
+  windowsTest('single and batch stops leave the exact process alive when either lock stays held', async () => {
     const victim = spawn('powershell.exe', [
       '-NoProfile', '-NonInteractive', '-Command',
       '$self = Get-Process -Id $PID; [Console]::Out.WriteLine("$PID $($self.StartTime.ToUniversalTime().ToFileTimeUtc())"); [Console]::Out.Flush(); Start-Sleep -Seconds 60',
@@ -118,14 +128,65 @@ describe('Studio credential lock', () => {
     victim.stdout!.once('data', (chunk: string) => resolve(chunk.trim()));
     const [pid, startedAt] = (await identity).split(' ');
     try {
-      expect(powershell(buildWindowsStudioStopScript(Number(pid), startedAt)).status).toBe(0);
+      const scripts = [
+        buildWindowsStudioStopScript(Number(pid), startedAt, 150),
+        buildWindowsStudioStopManyScript([{ pid: Number(pid), startedAt }], 150),
+      ];
+      for (const index of [0, 1]) {
+        const locks = [testLock(), testLock()];
+        const holder = await holdLock(locks[index], 30);
+        try {
+          for (const script of scripts) {
+            expect(powershell(syntheticLocks(script, locks)).status).toBe(4);
+            expect(powershell(`[bool](Get-Process -Id ${pid} -ErrorAction SilentlyContinue)`).stdout).toBe('True');
+          }
+          if (index === 1) expect(probe(locks[0])).toBe('True');
+        } finally {
+          holder.kill();
+        }
+      }
+      const mismatched = buildWindowsStudioStopScript(Number(pid), String(BigInt(startedAt) + 1n));
+      expect(powershell(syntheticLocks(mismatched)).status).toBe(0);
+      expect(powershell(`[bool](Get-Process -Id ${pid} -ErrorAction SilentlyContinue)`).stdout).toBe('True');
+      expect(powershell(syntheticLocks(scripts[0])).status).toBe(0);
       await exited;
     } finally {
       victim.kill();
     }
-  });
+  }, 45_000);
 
-  wslTest('every generated script parses as PowerShell', () => {
+  windowsTest.each([
+    { name: 'suspended abort', input: 'MCP_STUDIO_LAUNCH_ABORT\n', contended: true, survives: false },
+    { name: 'resumed abort', input: 'MCP_STUDIO_LAUNCH_ACCEPT\nMCP_STUDIO_LAUNCH_ABORT\n', contended: true, survives: true },
+    { name: 'resumed EOF', input: 'MCP_STUDIO_LAUNCH_ACCEPT\n', contended: true, survives: true },
+    { name: 'uncontended resumed abort', input: 'MCP_STUDIO_LAUNCH_ACCEPT\nMCP_STUDIO_LAUNCH_ABORT\n', contended: false, survives: false },
+  ])('retained launcher: $name', async ({ input, contended, survives }) => {
+    const exe = powershell('(Get-Process -Id $PID).Path').stdout;
+    // Studio is a GUI process. Run this console-only stand-in without a
+    // shared console, or WSL keeps waiting for the *surviving* child after
+    // the launcher has exited with a guard refusal.
+    const script = buildWindowsStudioStartScript(exe, ['-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 45'])
+      .replace('uint flags = CREATE_SUSPENDED |', 'uint flags = 0x08000000 | CREATE_SUSPENDED |');
+    const locks = [testLock(), testLock()];
+    const holder = contended ? await holdLock(locks[1], 30) : undefined;
+    try {
+      const result = powershell(syntheticLocks(script, locks), input);
+      const [identity, resumed] = result.stdout.split(/\r?\n/u);
+      const { pid, started } = JSON.parse(identity) as { pid: number; started: string };
+      try {
+        if (input.startsWith('MCP_STUDIO_LAUNCH_ACCEPT')) expect(resumed).toBe('MCP_STUDIO_LAUNCH_RESUMED');
+        expect(result.status).toBe(survives ? 4 : 0);
+        const alive = powershell(`[bool](Get-Process -Id ${pid} -ErrorAction SilentlyContinue)`);
+        expect(alive.stdout).toBe(survives ? 'True' : 'False');
+      } finally {
+        powershell(syntheticLocks(buildWindowsStudioStopScript(pid, started)));
+      }
+    } finally {
+      holder?.kill();
+    }
+  }, 35_000);
+
+  windowsTest('every generated script parses as PowerShell', () => {
     for (const script of [
       buildWindowsStudioStopScript(4242, '133700123456'),
       buildWindowsStudioStopManyScript([{ pid: 4242, startedAt: '133700123456' }, { pid: 4343, startedAt: '133700123457' }]),

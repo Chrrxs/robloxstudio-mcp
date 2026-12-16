@@ -76,6 +76,31 @@ describe('eval_*_runtime wait_until', () => {
     expect(request.mock.calls.map(([, , peer]) => peer)).toEqual(['peer:server', 'peer:server', 'peer:server', 'peer:server']);
   });
 
+  test('a combined eval gives code the requested deadline and probes only the time left', async () => {
+    jest.replaceProperty(process, 'env', { ...process.env, ROBLOX_STUDIO_MCP_RESPONSE_BUDGET_MS: '25000' });
+    const { tools, request } = setup(async (_endpoint, data) => {
+      if (isProbe(data.code)) return { ok: true, result: 'Ttrue' };
+      await new Promise(resolve => setTimeout(resolve, 33_000));
+      return { ok: true, result: 'started' };
+    });
+    const call = tools.evalServerRuntime('task.wait(33)', 'instance:solo', 'slow-code', { wait_until: 'true', timeout_s: 33.5 });
+    await jest.advanceTimersByTimeAsync(33_000);
+    const { requestId } = parse(await call);
+    expect(parse(await tools.getRequestStatus(requestId))).toMatchObject({
+      state: 'settled', result: { satisfied: true, polls: 1, code_result: 'started' },
+    });
+    expect(request.mock.calls.map(call => [call[3], call[5]])).toEqual([[33_500, 'slow-code'], [500, undefined]]);
+  });
+
+  test('does not send an expired probe if routing took the rest of the deadline', async () => {
+    const { tools, bridge, request } = setup(() => ({ ok: true, result: 'Ttrue' }));
+    jest.spyOn(bridge, 'refreshTopologyForRouting').mockImplementationOnce(() => new Promise<void>(resolve => setTimeout(resolve, 300)));
+    const call = tools.evalServerRuntime(undefined, 'instance:solo', undefined, { wait_until: 'true', timeout_s: 0.2 });
+    await jest.advanceTimersByTimeAsync(300);
+    expect(parse(await call)).toMatchObject({ satisfied: false, polls: 0 });
+    expect(request).not.toHaveBeenCalled();
+  });
+
   test('polls a client and reports the last value on timeout', async () => {
     const { tools, request } = setup(() => ({ bridge: 'ok', ok: true, result: 'F3', output: [] }));
     const pending = tools.evalClientRuntime(undefined, undefined, 'instance:solo', undefined, { wait_until: '#game.Players:GetPlayers() > 3', timeout_s: 1, poll_ms: 250 });
@@ -196,6 +221,13 @@ describe('eval_*_runtime wait_until', () => {
   test('rejects a call with neither code nor wait_until', async () => {
     const { tools } = setup(() => ({}));
     await expect(tools.evalServerRuntime(undefined, 'instance:solo')).rejects.toThrow('eval_server_runtime requires code or wait_until');
+  });
+
+  test.each([0, -1, NaN, Infinity, 301])('rejects a code-only timeout_s of %p before dispatch', async (timeout_s) => {
+    const { tools, bridge, request } = setup(() => ({}));
+    await expect(tools.evalServerRuntime('return 1', 'instance:solo', undefined, { timeout_s })).rejects.toThrow('timeout_s');
+    expect(request).not.toHaveBeenCalled();
+    expect(bridge.getPendingRequestCount()).toBe(0);
   });
 
   test.each([

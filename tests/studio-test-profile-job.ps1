@@ -16,7 +16,8 @@ if ($parseErrors.Count -ne 0) { throw ($parseErrors | Out-String) }
 $initializer = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Initialize-StudioHarnessJob' }, $true)
 if ($null -eq $initializer) { throw 'Native containment helper is unavailable.' }
 . ([scriptblock]::Create($initializer.Extent.Text))
-Initialize-StudioHarnessJob
+$guard = [IO.File]::ReadAllText((Join-Path (Split-Path -Parent $LauncherPath) 'studio-credential-guard.cs'))
+Initialize-StudioHarnessJob ($guard.Replace('www.roblox.com-', ('fixture-' + [Guid]::NewGuid().ToString('N') + '-')))
 
 $targetSid = $null
 $sourceSid = [Security.Principal.WindowsIdentity]::GetCurrent().User

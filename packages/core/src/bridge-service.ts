@@ -441,6 +441,14 @@ export interface RoutingError {
   data: PublicTopologyChoices;
 }
 
+export function disconnectedInstanceError(instanceId: string, data: PublicTopologyChoices): RoutingError {
+  return {
+    code: 'unrecognized_instance_id',
+    message: `instance_id "${instanceId}" is not connected. For a managed launch, check manage_instance action=status with this instance_id to see whether Studio is still running. Otherwise use an ID from get_connected_instances.`,
+    data,
+  };
+}
+
 export class RoutingFailure extends Error {
   readonly routingError: RoutingError;
 
@@ -1204,14 +1212,7 @@ export class BridgeService implements StudioTransportQueue {
     if (input.instance_id !== undefined) {
       const peers = this.getPeersInScope(input.instance_id);
       if (peers.length === 0) {
-        return {
-          ok: false,
-          error: {
-            code: 'unrecognized_instance_id',
-            message: `instance_id "${input.instance_id}" is not connected. Pass a connected top-level or grouped role-suffixed Instance ID.`,
-            data: errorData,
-          },
-        };
+        return { ok: false, error: disconnectedInstanceError(input.instance_id, errorData) };
       }
       return this.resolveWithinScope(peers, input.target, errorData, input.instance_id);
     }
@@ -1408,9 +1409,9 @@ export class BridgeService implements StudioTransportQueue {
     return { kind: 'pending', requestId, request };
   }
 
-  // Identical retries of a finished operation recover its retained outcome and
-  // never dispatch again.
-  private replayRetained(status: RequestStatus, targetPeerId: string): Promise<unknown> {
+  // Recover a finished operation's original response or failure without a
+  // second dispatch, for both identical retries and submitted operations.
+  replayRetained(status: RequestStatus, targetPeerId: string): Promise<unknown> {
     const { requestId } = status;
     if (status.state === 'settled' && !status.resultUnavailable) {
       const error = status.error;

@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { BridgeService } from '../bridge-service.js';
+import { ManagedInstanceRegistry } from '../managed-instance-registry.js';
 import { RobloxStudioTools } from '../tools/index.js';
 import { StudioInstanceManager } from '../studio-instance-manager.js';
 import type { StudioProcessAdapter, StudioProcessInfo } from '../studio-instance-manager.js';
@@ -24,13 +25,17 @@ function parseToolText(result: { content: Array<{ text: string }> }): Record<str
 describe('managed Studio launch observation', () => {
   let registryDir: string;
   let processes: StudioProcessInfo[];
+  let registry: ManagedInstanceRegistry;
+  let adapter: StudioProcessAdapter;
   let manager: StudioInstanceManager;
+  let bridge: BridgeService;
   let tools: RobloxStudioTools;
 
   beforeEach(() => {
     registryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-launch-observation-'));
     processes = [];
-    const adapter: StudioProcessAdapter = {
+    registry = new ManagedInstanceRegistry(registryDir);
+    adapter = {
       currentBootId: () => 'launch-observation-boot',
       resolveStudioExe: () => STUDIO.Path!,
       spawnStudio: () => {
@@ -48,13 +53,92 @@ describe('managed Studio launch observation', () => {
       listStudioProcesses: () => processes,
       stopProcess: () => { processes = []; },
     };
-    manager = new StudioInstanceManager({ registryDir, processAdapter: adapter });
-    tools = new RobloxStudioTools(new BridgeService());
+    manager = new StudioInstanceManager({ registry, processAdapter: adapter });
+    bridge = new BridgeService();
+    tools = new RobloxStudioTools(bridge);
     Object.defineProperty(tools, 'instanceManager', { value: manager });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await tools.dispose();
+    jest.restoreAllMocks();
     fs.rmSync(registryDir, { recursive: true, force: true });
+  });
+
+  async function authorizedLaunch() {
+    const record = await manager.launch({
+      source: 'local_file', localPlaceFile: path.join(registryDir, 'carbon-serve.rbxl'), requireProcessIdentity: true,
+    });
+    await manager.authorizeByLaunchId(record.recordId!);
+    return record;
+  }
+
+  test('a slow proxy attaching the edit peer cannot undo a completed Carbon handoff', async () => {
+    const proxy = new StudioInstanceManager({ registryDir, processAdapter: adapter });
+    const record = await authorizedLaunch();
+    const [snapshot] = await proxy.pendingLaunches();
+    expect(snapshot.processAuthorizationState).toBe('authorized');
+
+    // Both brokers saw the same registration. The proxy's process lookup
+    // finishes only after the port owner has answered Carbon's complete.
+    const instanceId = 'instance:vuq-ab4';
+    for (const name of ['other-a', 'other-b', 'other-c', 'carbon-serve']) {
+      expect(bridge.registerPeer({
+        peerId: name, transportPeerId: name, role: 'edit', placeName: `${name}.rbxl`,
+        instanceId: name === 'carbon-serve' ? instanceId : `instance:${name}`,
+      }).ok).toBe(true);
+    }
+    const status = () => tools.manageInstance({ action: 'status', launch_id: record.recordId });
+    expect(parseToolText(await status())).toMatchObject({ instance_id: instanceId, connected: true });
+    await manager.completeByLaunchId(record.recordId!);
+    await proxy.attachInstanceId(snapshot, instanceId);
+    expect(await registry.findAnyByRecordId(record.recordId!)).toMatchObject({
+      instanceId, state: 'connected', processAuthorizationState: 'released',
+    });
+    expect(await proxy.get(instanceId)).toMatchObject({ processAuthorizationState: 'released' });
+
+    // The next ordinary sweep used to stop this exact Studio as an orphan.
+    expect(parseToolText(await status())).toMatchObject({
+      instance_id: instanceId, process_running: true, process_ownership_released: true, connected: true,
+    });
+    expect(processes).toEqual([STUDIO]);
+    expect(parseToolText(await tools.getConnectedInstances()).instances).toHaveLength(4);
+    expect(bridge.resolveTarget({ instance_id: instanceId })).toMatchObject({ ok: true, targetPeerId: 'carbon-serve' });
+
+    await manager.close(record);
+    bridge.unregisterPeer('carbon-serve');
+    await expect(tools.soloPlaytest('start', 'play', undefined, instanceId)).rejects.toMatchObject({
+      routingError: { code: 'unrecognized_instance_id', message: expect.stringContaining('manage_instance action=status') },
+    });
+    expect(parseToolText(await status())).toMatchObject({ process_running: false, connected: false });
+    expect(bridge.getPendingRequestCount()).toBe(0);
+  });
+
+  test('a sweep with a pre-completion snapshot rechecks ownership before stopping Studio', async () => {
+    const record = await authorizedLaunch();
+    const beforeRelease = await registry.listOpenUnchecked();
+    await manager.completeByLaunchId(record.recordId!);
+    jest.spyOn(registry, 'listOpenUnchecked').mockResolvedValueOnce(beforeRelease);
+    await manager.list();
+    expect(processes).toEqual([STUDIO]);
+    await manager.close(record);
+  });
+
+  test('an ownership release guards the launch until its registry write finishes', async () => {
+    const record = await authorizedLaunch();
+    const other = new StudioInstanceManager({ registryDir, processAdapter: adapter });
+    const write = registry.upsert.bind(registry);
+    const before = manager.retainedLaunchCount();
+    jest.spyOn(registry, 'upsert').mockImplementationOnce(async (update) => {
+      expect(update.processAuthorizationState).toBe('released');
+      expect(manager.retainedLaunchCount()).toBe(before);
+      await other.list();
+      expect(processes).toEqual([STUDIO]);
+      return write(update);
+    });
+    await manager.completeByLaunchId(record.recordId!);
+    expect(manager.retainedLaunchCount()).toBe(before - 1);
+    await manager.close(record);
   });
 
   test.each([

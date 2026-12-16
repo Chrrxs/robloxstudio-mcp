@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory = $true, ParameterSetName = 'Inline')][string]$Payload,
     [Parameter(Mandatory = $true, ParameterSetName = 'Stdin')][switch]$PayloadFromStdin,
-    [switch]$Child
+    [switch]$Child,
+    [switch]$WatchParent
 )
 
 $ErrorActionPreference = 'Stop'
@@ -152,7 +153,7 @@ try {
         if (-not $config.launchGate) { throw 'Missing parent containment gate; use the public launcher.' }
         $gateDeadline = [DateTime]::UtcNow.AddSeconds(30)
         # No descendant may start until the source has assigned this process to
-        # its kill-on-close job. A source crash before assignment leaves no work.
+        # its containment job. A source crash before assignment leaves no work.
         while (-not (Test-Path -LiteralPath $config.launchGate -PathType Leaf)) {
             if ([DateTime]::UtcNow -ge $gateDeadline) { throw 'The parent did not establish process containment; no harness was started.' }
             Start-Sleep -Milliseconds 50
@@ -204,15 +205,15 @@ try {
     Write-Host ('Windows-local harness checkout: ' + $config.repo)
     Write-Host 'Setup prepares the harness and initializes missing settings automatically. Studio must be installed for the dedicated account; normal test runs never change its global settings.'
     Write-Host 'Studio needs an interactive Windows desktop. No elevation fallback or personal-profile reuse is attempted.'
-    Write-Host 'Cancellation terminates this launch and its descendants only. An abnormal exit may leave test-profile worker files for inspection; it never closes pre-existing personal Studio.'
+    Write-Host 'Cancellation waits for Studio credential refresh before stopping this launch and its descendants only. If cleanup cannot acquire the locks, it leaves processes running.'
     Write-Host 'Credentials stay in this source user Windows Credential Manager vault on this machine, never in files, logs, or process arguments. Runs never prompt. To reauthorize, use forget --user <account>, then setup --user <account>.'
     $selection = Get-StudioTestLaunchCredential -Mode $config.mode -UserName $config.user -TargetSid $targetSid
     $credential = $selection.Credential
 
-    # The job handle is owned only by this source process. Windows closes it on
-    # cancellation or abrupt source exit, terminating all contained descendants.
-    function Initialize-StudioHarnessJob {
-    Add-Type -TypeDefinition @'
+    # The source process owns this non-breakaway job. Kill-on-close would
+    # terminate live Studios outside the refresh guard on a failed cleanup.
+    function Initialize-StudioHarnessJob([string]$GuardSource) {
+    $source = @'
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -221,31 +222,12 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 public sealed class StudioHarnessJob : IDisposable {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BasicLimits {
-        public long ProcessTime, JobTime;
-        public uint Flags;
-        public UIntPtr MinimumWorkingSet, MaximumWorkingSet;
-        public uint ActiveProcesses;
-        public UIntPtr Affinity;
-        public uint Priority, Scheduling;
-    }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct IoCounters {
-        public ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes;
-    }
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ExtendedLimits {
-        public BasicLimits Basic;
-        public IoCounters Io;
-        public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
-    }
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateJobObject(IntPtr attributes, string name);
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool SetInformationJobObject(SafeFileHandle job, int infoClass, ref ExtendedLimits limits, uint size);
-    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool TerminateJobObject(SafeFileHandle job, uint exitCode);
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool QueryInformationJobObject(SafeFileHandle job, int infoClass, IntPtr information, uint size, out uint returned);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -264,13 +246,6 @@ public sealed class StudioHarnessJob : IDisposable {
     public StudioHarnessJob() {
         handle = CreateJobObject(IntPtr.Zero, null);
         if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
-        ExtendedLimits limits = new ExtendedLimits();
-        limits.Basic.Flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if (!SetInformationJobObject(handle, 9, ref limits, (uint)Marshal.SizeOf(typeof(ExtendedLimits)))) {
-            int error = Marshal.GetLastWin32Error();
-            handle.Dispose();
-            throw new Win32Exception(error);
-        }
     }
     public void Assign(IntPtr process) {
         if (!AssignProcessToJobObject(handle, process)) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -390,22 +365,47 @@ public sealed class StudioHarnessJob : IDisposable {
             return false;
         }
         if (!graceReported) {
-            Console.Error.WriteLine("Harness exited with an owned Roblox installer still active; allowing up to 10 minutes for installer completion before containment cleanup. No Studio retry is started. Explicit cancellation still terminates this job immediately.");
+            Console.Error.WriteLine("Harness exited with an owned Roblox installer still active; allowing up to 10 minutes for installer completion before containment cleanup. No Studio retry is started. Cancellation skips installer grace but still waits for credential refresh.");
             graceReported = true;
         }
         nextScanMilliseconds = Math.Min(elapsedMilliseconds + 250, MaximumInstallerGraceMilliseconds);
         return true;
     }
-    public void Dispose() { handle.Dispose(); }
+    public void Dispose() {
+        if (handle.IsClosed) return;
+        // Wait on membership, not individual handles: the wrapper owns a
+        // different user's job. Close passively on error, including timeout.
+        try {
+            using (var guard = StudioCleanup.CredentialGuard.Enter(() => OwnedProcessIds().Length == 0)) {
+                if (guard == null) return;
+                if (!TerminateJobObject(handle, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                var clock = Stopwatch.StartNew();
+                while (OwnedProcessIds().Length != 0) {
+                    if (clock.ElapsedMilliseconds >= 30000) throw new TimeoutException("Studio harness job did not drain");
+                    System.Threading.Thread.Sleep(20);
+                }
+            }
+        } finally { handle.Dispose(); }
+    }
 }
 '@
+    Add-Type -TypeDefinition ($source + "`n" + $GuardSource)
     }
-    Initialize-StudioHarnessJob
+    # Compile from the source user's files, never the writable child snapshot.
+    Initialize-StudioHarnessJob ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'studio-credential-guard.cs')))
+
+    # A launcher SIGTERM closes this pipe instead of killing the process
+    # holding the containment job. Read asynchronously; no stdin polling.
+    if ($WatchParent) {
+        $parentPipe = [Console]::OpenStandardInput()
+        $cancel = $parentPipe.ReadAsync((New-Object byte[] 1), 0, 1)
+    }
 
     $logDirectory = Join-Path ([IO.Path]::GetTempPath()) ('rsmcp-test-profile-' + [Guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $logDirectory
     $process = $null
     $started = $false
+    $assigned = $false
     $job = $null
     $startInfo = $null
     $stdoutLog = $null
@@ -477,6 +477,8 @@ public sealed class StudioHarnessJob : IDisposable {
         $credential = $null
         $selection = $null
         $job.Assign($process.Handle)
+        $assigned = $true
+        if ($WatchParent -and $cancel.IsCompleted) { throw 'Studio test cancelled before bootstrap.' }
         # The child reads to EOF before checking the gate. Contain it first,
         # then deliver configuration and close the pipe; no descendants start
         # until the gate is opened below. A failed write follows job cleanup.
@@ -488,6 +490,7 @@ public sealed class StudioHarnessJob : IDisposable {
         $stdoutRead = $process.StandardOutput.ReadAsync($stdoutBuffer, 0, $stdoutBuffer.Length)
         $stderrRead = $process.StandardError.ReadAsync($stderrBuffer, 0, $stderrBuffer.Length)
         while ($null -ne $stdoutRead -or $null -ne $stderrRead -or -not $process.HasExited -or $null -ne $job) {
+            if ($WatchParent -and $cancel.IsCompleted) { throw 'Studio test cancelled. Waiting for credential-safe cleanup.' }
             if ($process.HasExited -and $null -ne $job) {
                 # An ordinary harness failure must not interrupt an in-progress
                 # owned update. Keep draining inherited pipes during its grace.
@@ -520,12 +523,16 @@ public sealed class StudioHarnessJob : IDisposable {
         if ($null -ne $selection) { $selection.Credential.Password.Dispose(); $selection = $null }
         $credential = $null
         if ($null -ne $startInfo) { $startInfo.Password = $null }
-        # Exceptions/cancellation bypass ordinary-exit grace and fail closed.
-        if ($null -ne $job) { $job.Dispose() }
+        # Exceptions/cancellation bypass installer grace, never the refresh guard.
+        $cleanupError = $null
+        if ($null -ne $job) {
+            try { $job.Dispose() }
+            catch { $cleanupError = $_; $exitCode = 1 }
+        }
         # Assignment failure can leave only the gated wrapper outside the job.
         if ($null -ne $process) {
             try {
-                if ($started -and -not $process.HasExited) { $process.Kill() }
+                if ($started -and -not $assigned -and -not $process.HasExited) { $process.Kill() }
             } catch {
                 [Console]::Error.WriteLine('Unable to confirm gated-wrapper termination: ' + $_.Exception.Message)
             } finally { $process.Dispose() }
@@ -535,14 +542,19 @@ public sealed class StudioHarnessJob : IDisposable {
         if ($exitCode -eq 0) {
             Remove-Item -LiteralPath $logDirectory -Recurse -Force -ErrorAction SilentlyContinue
         } else {
-            [Console]::Error.WriteLine('Abnormal launch: diagnostics retained at ' + $logDirectory + '. Containment cleanup terminated owned leftovers after any ordinary-exit installer grace; cancellation and verification failures receive no grace. Inspect leftover worker directories only in the dedicated test profile.')
+            [Console]::Error.WriteLine('Abnormal launch: diagnostics retained at ' + $logDirectory + '. Inspect any remaining processes or worker directories only in the dedicated test profile.')
         }
+        if ($null -ne $cleanupError) { throw $cleanupError }
     }
     exit $exitCode
 } catch {
     $launchSide = if ($Child) { 'child' } else { 'source' }
     [Console]::Error.WriteLine(('Studio launcher {0} failure at line {1}: {2}' -f $launchSide, $_.InvocationInfo.ScriptLineNumber, $_.Exception.Message))
-    [Console]::Error.WriteLine('Setup automatically prepares the workspace and settings. The dedicated Windows account, its Studio installation, native Node, Secondary Logon, and an interactive desktop must be available. Runs never prompt. For authentication failures, use forget then setup to reauthorize; forget only removes the named source-vault entry. No elevation fallback is attempted.')
+    if ($_.Exception.Message -match 'Studio sign-in locks') {
+        [Console]::Error.WriteLine('Let Studio finish refreshing and close only the affected test instances before retrying. No Windows credential change is needed.')
+    } else {
+        [Console]::Error.WriteLine('Setup automatically prepares the workspace and settings. The dedicated Windows account, its Studio installation, native Node, Secondary Logon, and an interactive desktop must be available. Runs never prompt. For Windows logon failures, use forget then setup to reauthorize; forget only removes the named source-vault entry. No elevation fallback is attempted.')
+    }
     exit 1
 } finally {
     if ($null -ne $selection) { $selection.Credential.Password.Dispose() }

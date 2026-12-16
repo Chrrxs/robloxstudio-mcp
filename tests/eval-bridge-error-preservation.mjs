@@ -7,6 +7,7 @@
 //
 // Regression test for the eval-bridge error-swallow bug fixed in v2.11.3.
 
+import { randomUUID } from 'node:crypto';
 import { McpClient, runTest, assert, assertContains, assertNotContains, startPlaytestAndWait, safeStopPlaytest } from './lib/mcp-client.mjs';
 
 const MARKER = 'EVAL_ERR_MARKER_3f4a9c';
@@ -149,6 +150,18 @@ require(module)
       'client parse-error response carries the normalized user-code parser diagnostic');
     assertNotContains(r7.error || '', GENERIC,
       'client parse-error response does NOT fall back to the generic require wrapper');
+
+    // A code-only call used to time out after 30 s, hiding the actual Luau
+    // failure even when the caller allowed 70 s.
+    const operationId = randomUUID();
+    const delayed = await client.callToolError('eval_server_runtime', {
+      code: `task.wait(33); error("${MARKER}-delayed")`,
+      timeout_s: 70,
+      operation_id: operationId,
+    }, 75_000);
+    assertContains(delayed.error || '', `${MARKER}-delayed`, 'long eval returns its Luau failure, not a bridge timeout');
+    const status = await client.callTool('get_request_status', { request_id: operationId });
+    assert(status.state === 'settled' && !status.waiterEndedAt, 'the original operation stayed open until Studio answered');
   } finally {
     await safeStopPlaytest(client);
   }
