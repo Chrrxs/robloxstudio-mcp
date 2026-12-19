@@ -1,6 +1,7 @@
 import { EventEmitter, once } from 'node:events';
 import { Client, InMemoryTransport, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/server/validators/ajv';
 import type { Server as HttpServer } from 'node:http';
 import { BridgeService, MultiplayerGroupInUseError, RequestFailure, RoutingFailure } from '../bridge-service.js';
 import { createHttpServer, TOOL_HANDLERS } from '../http-server.js';
@@ -661,21 +662,17 @@ describe('MCP v2 tool runtime', () => {
     );
   });
 
-  test.each([
-    ['legacy', undefined, true],
-    ['2026-07-28', { mode: { pin: '2026-07-28' as const } }, false],
-  ])('serves %s clients on the shared HTTP endpoint', async (_label, versionNegotiation, keepsTextProjection) => {
-    const definition = TOOL_DEFINITIONS.find((tool) => tool.name === 'get_place_info')!;
-    const getPlaceInfo = jest.fn(async () => ({
-      content: [{ type: 'text', text: JSON.stringify({ placeId: 123 }) }],
+  test('reuses validators across stateless HTTP requests without mixing legacy and modern results', async () => {
+    const getPlaceInfo = jest.fn(async (instanceId: string) => ({
+      content: [{ type: 'text', text: JSON.stringify({ instanceId }) }],
     }));
-    const tools = { getPlaceInfo } as unknown as RobloxStudioTools;
-    const bridge = new BridgeService();
+    const tools = { getPlaceInfo, dispose: jest.fn() } as unknown as RobloxStudioTools;
+    const getValidator = jest.spyOn(AjvJsonSchemaValidator.prototype, 'getValidator');
     const app = createHttpServer(
       tools,
-      bridge,
+      new BridgeService(),
       new Set(['get_place_info']),
-      { name: 'test-server', version: '3.0.0', tools: [definition] },
+      { name: 'test-server', version: '3.0.0', tools: TOOL_DEFINITIONS },
     );
     const httpServer = await new Promise<HttpServer>((resolve, reject) => {
       const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
@@ -684,23 +681,37 @@ describe('MCP v2 tool runtime', () => {
     const address = httpServer.address();
     if (!address || typeof address === 'string') throw new Error('HTTP test server did not bind a TCP port');
 
-    const client = new Client(
-      { name: 'test-client', version: '1.0.0' },
-      versionNegotiation ? { versionNegotiation } : undefined,
+    const url = new URL(`http://127.0.0.1:${address.port}/mcp`);
+    const legacy = new Client({ name: 'legacy', version: '1.0.0' });
+    const modern = new Client(
+      { name: 'modern', version: '1.0.0' },
+      { versionNegotiation: { mode: { pin: '2026-07-28' } } },
     );
-    const transport = new StreamableHTTPClientTransport(
-      new URL(`http://127.0.0.1:${address.port}/mcp`),
-    );
+    const transport = new StreamableHTTPClientTransport(url);
 
     try {
-      await client.connect(transport);
-      const result = await client.callTool({ name: 'get_place_info', arguments: {} });
-      expect(result.structuredContent).toEqual({ placeId: 123 });
-      expect(result.content.some((block) => block.type === 'text')).toBe(keepsTextProjection);
-      expect(getPlaceInfo).toHaveBeenCalled();
+      await legacy.connect(transport);
+      expect(transport.sessionId).toBeUndefined();
+      await modern.connect(new StreamableHTTPClientTransport(url));
+
+      const [legacyResult, modernResult] = await Promise.all([
+        legacy.callTool({ name: 'get_place_info', arguments: { instance_id: 'a' } }),
+        modern.callTool({ name: 'get_place_info', arguments: { instance_id: 'b' } }),
+      ]);
+      expect(legacyResult.structuredContent).toEqual({ instanceId: 'a' });
+      expect(legacyResult.content).toEqual([{ type: 'text', text: JSON.stringify(legacyResult.structuredContent) }]);
+      expect(modernResult.structuredContent).toEqual({ instanceId: 'b' });
+      expect(modernResult.content).toEqual([]);
+
+      const invalid = await legacy.callTool({ name: 'get_place_info', arguments: { instance_id: 42 } });
+      expect(invalid.isError).toBe(true);
+      expect(getPlaceInfo).toHaveBeenCalledTimes(2);
+      // One input and one output validator for the only allowed tool, not per POST.
+      expect(getValidator).toHaveBeenCalledTimes(2);
     } finally {
-      await client.close().catch(() => {});
-      await (app as any).closeMcpHandler?.();
+      getValidator.mockRestore();
+      await Promise.allSettled([legacy.close(), modern.close()]);
+      await app.cleanup();
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
     }
   });

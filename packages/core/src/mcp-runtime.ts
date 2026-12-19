@@ -7,6 +7,7 @@ import {
   type McpRequestContext,
   type ToolAnnotations,
 } from '@modelcontextprotocol/server';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/server/validators/ajv';
 import { agentResults } from './agent-results.js';
 import { MultiplayerGroupInUseError, RequestFailure, RoutingFailure, StudioOperationError } from './bridge-service.js';
 import { registerResourceHandlers } from './mcp-compat.js';
@@ -385,7 +386,47 @@ export function serverInstructions(definitions: readonly ToolDefinition[]): stri
   return instructions.join(' ');
 }
 
+// fromJsonSchema's default Ajv retains schemas by object identity. Compacting
+// inputs for every POST would add a new cache entry per tool per request.
+// Keep both the validator and the prepared schemas local to this catalog.
+function createToolCatalog(compact = false) {
+  const validator = new AjvJsonSchemaValidator();
+
+  function compile(definition: ToolDefinition) {
+    const { name, description, inputSchema, outputSchema, annotations } = publicToolDefinition(definition);
+    const compactTool = compact && agentResults.has(name) ? name : undefined;
+    return {
+      compactTool,
+      config: {
+        description,
+        inputSchema: fromJsonSchema<Record<string, unknown>>(inputSchema, validator),
+        ...(outputSchema && !compactTool
+          ? { outputSchema: fromJsonSchema<Record<string, unknown>>(outputSchema as Record<string, unknown>, validator) }
+          : {}),
+        annotations,
+      },
+    };
+  }
+
+  const compiled = new Map<ToolDefinition, ReturnType<typeof compile>>();
+  return {
+    validator,
+    get(definition: ToolDefinition) {
+      let tool = compiled.get(definition);
+      if (!tool) {
+        tool = compile(definition);
+        compiled.set(definition, tool);
+      }
+      return tool;
+    },
+  };
+}
+
 export function createToolServer(options: McpRuntimeOptions): McpServer {
+  return buildToolServer(options, createToolCatalog(options.compact));
+}
+
+function buildToolServer(options: McpRuntimeOptions, catalog: ReturnType<typeof createToolCatalog>): McpServer {
   const definitions = options.config.tools.filter(
     (definition) => !options.allowedTools || options.allowedTools.has(definition.name),
   );
@@ -403,19 +444,10 @@ export function createToolServer(options: McpRuntimeOptions): McpServer {
   registerResourceHandlers(server);
 
   function register(definition: ToolDefinition) {
-    const publicDefinition = publicToolDefinition(definition);
-    const compactTool = options.compact && agentResults.has(definition.name) ? definition.name : undefined;
-
+    const { config, compactTool } = catalog.get(definition);
     server.registerTool(
       definition.name,
-      {
-        description: publicDefinition.description,
-        inputSchema: fromJsonSchema<Record<string, unknown>>(publicDefinition.inputSchema),
-        ...(publicDefinition.outputSchema && !compactTool
-          ? { outputSchema: fromJsonSchema<Record<string, unknown>>(publicDefinition.outputSchema as Record<string, unknown>) }
-          : {}),
-        annotations: publicDefinition.annotations,
-      },
+      config,
       async (args, context) => {
         try {
           const raw = await options.invoke(
@@ -447,7 +479,7 @@ export function createToolServer(options: McpRuntimeOptions): McpServer {
       inputSchema: fromJsonSchema<{ name: string }>({
         type: 'object', additionalProperties: false, required: ['name'],
         properties: { name: { type: 'string', enum: [...deferred.keys()], description: 'Tool to expose.' } },
-      }),
+      }, catalog.validator),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     }, async ({ name }) => {
       const definition = deferred.get(name);
@@ -465,8 +497,10 @@ export function createToolServer(options: McpRuntimeOptions): McpServer {
 // HTTP is stateless and shared with programmatic consumers. Tool activation
 // requires a connection that persists across requests.
 export function createToolHttpHandler(options: Omit<McpRuntimeOptions, 'era' | 'deferTools' | 'compact'>): McpHttpHandler {
+  // Share only the catalog. Each exchange owns its server, transport and signal.
+  const catalog = createToolCatalog();
   return createMcpHandler(
-    (context) => createToolServer({ ...options, era: context.era }),
+    (context) => buildToolServer({ ...options, era: context.era }, catalog),
     {
       responseMode: 'json',
       onerror: (error) => console.error('[mcp:http]', error),
